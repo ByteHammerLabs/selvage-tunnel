@@ -1,0 +1,40 @@
+# Secrets and local configuration
+.env
+.env.*
+deploy/server.env
+*.pem
+*.key
+private-key.pem
+token
+secrets/
+
+# Go
+/bin/
+/dist/
+*.test
+*.out
+coverage.out
+coverage.html
+go.work
+go.work.sum
+
+# Node / TypeScript
+node_modules/
+clients/ts/dist/
+clients/ts/coverage/
+npm-debug.log*
+
+# Logs and temporary files
+*.log
+tmp/
+
+# Worktrees and local agent state
+.worktrees/
+.workbuddy/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*~
