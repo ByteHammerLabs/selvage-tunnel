@@ -104,6 +104,37 @@ flowchart LR
 | P2P transport | Optional peer mode using ICE/QUIC, with mandatory relay fallback |
 | PostgreSQL | Tunnels, jobs, server certificates, rate limits, schema migrations |
 
+## Examples
+
+Two runnable examples are included:
+
+- [`examples/local-http`](examples/local-http/README.md) - a Go client example
+  that starts a loopback HTTP service, publishes it through the relay, and
+  prints a one-time pairing link.
+- [`clients/ts/examples`](clients/ts/examples/README.md) - a TypeScript
+  `remote-pair` example with host and remote roles sharing chat and file
+  transfer through the relay.
+
+Run the Go example:
+
+```bash
+go run ./examples/local-http \
+  -api https://your-api.example.com \
+  -profile remote
+```
+
+Run the TypeScript example:
+
+```bash
+cd clients/ts
+npm ci
+npm run example:remote-pair -- \
+  --api https://your-api.example.com \
+  --profile remote
+```
+
+Both examples are relay-mode demos. P2P peer mode is separate and optional.
+
 ## Build and test
 
 ```bash
