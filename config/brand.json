@@ -1,0 +1,86 @@
+{
+  "default_profile": "selvage-tunnel",
+  "protocol": {
+    "bridge_subprotocol": "opentunnel",
+    "p2p_subprotocol": "selvage-tunnel.p2p.v1",
+    "p2p_relay_subprotocol": "selvage-tunnel.p2p.relay.v1",
+    "p2p_legacy_subprotocol": "opentunnel.p2p.v1",
+    "p2p_legacy_relay_subprotocol": "opentunnel.p2p.relay.v1",
+    "p2p_alpn": "opentunnel.p2p.v1",
+    "p2p_sas_domain": "opentunnel.p2p.v1",
+    "p2p_cert_common_name": "selvage-tunnel-p2p",
+    "mesh_magic": "OPENTUNNEL-MESH/2 ",
+    "mesh_accept_label": "selvage-tunnel mesh/2 accept",
+    "mesh_dial_label": "selvage-tunnel mesh/2 dial",
+    "forward_magic": "OPENTUNNEL-FORWARD/2 ",
+    "forward_label": "selvage-tunnel forward/2",
+    "control_auth_header": "x-opentunnel-auth",
+    "control_label": "selvage-tunnel control/2"
+  },
+  "profiles": {
+    "selvage-tunnel": {
+      "name": "selvage-tunnel",
+      "display_name": "Selvage Tunnel",
+      "user_agent": "selvage-tunnel/{version}",
+      "server_user_agent": "selvage-tunnel-server/{version}",
+      "sdk_user_agent": "selvage-tunnel-sdk/0.1.0",
+      "metrics_prefix": "selvage_tunnel",
+      "metrics_runtime_name": "process_goroutines",
+      "metrics_runtime_help": "goroutines",
+      "storage_dir": "selvage-tunnel",
+      "env_prefix": "SELVAGE",
+      "service_prefix": "selvage-tunnel",
+      "launchd_label": "xyz.selvage-tunnel",
+      "analytics_source": "selvage-tunnel",
+      "analytics_cli_names": [
+        "selvage-tunnel",
+        "opentunnel"
+      ],
+      "analytics_sdk_names": [
+        "selvage-tunnel-sdk",
+        "opentunnel-sdk",
+        "bun"
+      ],
+      "default_api": "",
+      "domain": "",
+      "acme_email": "",
+      "cloudflare_zone_id": "",
+      "no_api_error": "no API endpoint configured; set {env_prefix}_API or --api",
+      "no_domain_error": "DOMAIN is not set; set {env_prefix}_DOMAIN or --domain",
+      "service_description": "{display_name} server",
+      "openapi_title": "Selvage Tunnel API",
+      "local_ca_common_name": "Selvage Tunnel insecure test CA"
+    },
+    "opentunnel": {
+      "name": "opentunnel",
+      "display_name": "OpenTunnel",
+      "user_agent": "opentunnel/{version}",
+      "server_user_agent": "opentunnel-server/{version}",
+      "sdk_user_agent": "opentunnel-sdk/0.1.0",
+      "metrics_prefix": "opentunnel",
+      "metrics_runtime_name": "tokio_tasks",
+      "metrics_runtime_help": "Tokio tasks",
+      "storage_dir": "opentunnel",
+      "env_prefix": "OPENTUNNEL",
+      "service_prefix": "opentunnel",
+      "launchd_label": "xyz.opentunnel",
+      "analytics_source": "opentunnel",
+      "analytics_cli_names": [
+        "opentunnel"
+      ],
+      "analytics_sdk_names": [
+        "opentunnel-sdk",
+        "bun"
+      ],
+      "default_api": "https://opentunnel.xyz",
+      "domain": "opentunnel.xyz",
+      "acme_email": "acme@opentunnel.xyz",
+      "cloudflare_zone_id": "43d8e5cf1c0ccc8c3868125be74a5e68",
+      "no_api_error": "no API endpoint configured; set {env_prefix}_API or --api",
+      "no_domain_error": "DOMAIN is not set; set {env_prefix}_DOMAIN or --domain",
+      "service_description": "{display_name} server",
+      "openapi_title": "OpenTunnel API",
+      "local_ca_common_name": "OpenTunnel insecure test CA"
+    }
+  }
+}

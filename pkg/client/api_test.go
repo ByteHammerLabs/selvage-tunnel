@@ -1,0 +1,170 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+)
+
+// apiServer returns the given status codes in order, then 200 with a tunnel JSON body.
+func apiServer(t *testing.T, statuses []int) (*API, *atomic.Int64) {
+	t.Helper()
+	var count atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		index := int(count.Add(1) - 1)
+		status := http.StatusOK
+		if index < len(statuses) {
+			status = statuses[index]
+		}
+		writer.Header().Set("Content-Type", "text/html")
+		writer.WriteHeader(status)
+		if status == http.StatusOK {
+			_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.selvage-tunnel.example","state":"offline"}`))
+			return
+		}
+		_, _ = writer.Write([]byte("<html><body>error code: 525</body></html>"))
+	}))
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(base, server.Client())
+	api.SetRetryScale(1000)
+	return api, &count
+}
+
+func TestAPIRetriesTransientFailures(t *testing.T) {
+	api, count := apiServer(t, []int{525, 502, 429})
+	info, err := api.Get(context.Background(), "token", "abc")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if info.ID != "abc" {
+		t.Fatalf("id = %q, want abc", info.ID)
+	}
+	if got := count.Load(); got != 4 {
+		t.Fatalf("requests = %d, want 4", got)
+	}
+}
+
+func TestAPIGivesUpWithTheStatus(t *testing.T) {
+	statuses := make([]int, 10)
+	for index := range statuses {
+		statuses[index] = 525
+	}
+	api, count := apiServer(t, statuses)
+	_, err := api.Certificate(context.Background(), "token", "abc")
+	if err == nil {
+		t.Fatal("Certificate succeeded, want an error")
+	}
+	var apiError *APIError
+	if !errors.As(err, &apiError) || apiError.Status != 525 {
+		t.Fatalf("error = %v, want APIError 525", err)
+	}
+	if got, want := err.Error(), "HttpError: Cloudflare 525: the SSL handshake with the server failed (HTTP 525)"; got != want {
+		t.Fatalf("error = %q, want %q", got, want)
+	}
+	if got := count.Load(); got != int64(protocol.Retries)+1 {
+		t.Fatalf("requests = %d, want %d", got, int64(protocol.Retries)+1)
+	}
+}
+
+func TestAPIRetriesCreationOnlyWhenItCannotHaveArrived(t *testing.T) {
+	api, count := apiServer(t, []int{525, 520})
+	_, err := api.Create(context.Background())
+	if err == nil {
+		t.Fatal("Create succeeded, want an error")
+	}
+	var apiError *APIError
+	if !errors.As(err, &apiError) || apiError.Status != 520 {
+		t.Fatalf("error = %v, want APIError 520", err)
+	}
+	if got := count.Load(); got != 2 {
+		t.Fatalf("requests = %d, want 2", got)
+	}
+}
+
+func TestAPIDoesNotRetryClientErrors(t *testing.T) {
+	api, count := apiServer(t, []int{404})
+	_, err := api.Get(context.Background(), "token", "abc")
+	var apiError *APIError
+	if !errors.As(err, &apiError) || apiError.Status != 404 {
+		t.Fatalf("error = %v, want APIError 404", err)
+	}
+	if got := count.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1", got)
+	}
+}
+
+// countingTransport simulates a failure before the connection is established.
+type countingTransport struct{ count atomic.Int64 }
+
+func (transport *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	transport.count.Add(1)
+	return nil, &url.Error{Op: "Post", URL: "http://example.invalid", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
+}
+
+func TestAPIRetriesConnectionFailures(t *testing.T) {
+	transport := &countingTransport{}
+	base, _ := url.Parse("http://example.invalid")
+	api := NewAPI(base, &http.Client{Transport: transport})
+	api.SetRetryScale(1000)
+	if _, err := api.Create(context.Background()); err == nil {
+		t.Fatal("Create succeeded, want an error")
+	}
+	if got := transport.count.Load(); got != int64(protocol.Retries)+1 {
+		t.Fatalf("attempts = %d, want %d", got, int64(protocol.Retries)+1)
+	}
+}
+
+// timeoutFailure simulates a read timeout after the request has been sent (response phase), not a failure before connection establishment.
+type timeoutFailure struct{}
+
+func (timeoutFailure) Error() string   { return "i/o timeout" }
+func (timeoutFailure) Timeout() bool   { return true }
+func (timeoutFailure) Temporary() bool { return true }
+
+// timeoutTransport counts attempts and returns a read timeout; http.Client wraps it in *url.Error.
+type timeoutTransport struct{ count atomic.Int64 }
+
+func (transport *timeoutTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	transport.count.Add(1)
+	return nil, &net.OpError{Op: "read", Net: "tcp", Err: timeoutFailure{}}
+}
+
+// TestAPIDoesNotRetryCreationAfterAReadTimeout verifies that a one-shot request
+// retries only failures before the connection is established; a response timeout must not resend POST /api/tunnel.
+func TestAPIDoesNotRetryCreationAfterAReadTimeout(t *testing.T) {
+	transport := &timeoutTransport{}
+	base, _ := url.Parse("http://example.invalid")
+	api := NewAPI(base, &http.Client{Transport: transport})
+	api.SetRetryScale(1000)
+	if _, err := api.Create(context.Background()); err == nil {
+		t.Fatal("Create succeeded, want a timeout error")
+	}
+	if got := transport.count.Load(); got != 1 {
+		t.Fatalf("Create attempts = %d, want 1", got)
+	}
+}
+
+// TestAPIRetriesIdempotentReadTimeout verifies that idempotent GET requests still retry timeouts.
+func TestAPIRetriesIdempotentReadTimeout(t *testing.T) {
+	transport := &timeoutTransport{}
+	base, _ := url.Parse("http://example.invalid")
+	api := NewAPI(base, &http.Client{Transport: transport})
+	api.SetRetryScale(1000)
+	if _, err := api.Get(context.Background(), "token", "abc"); err == nil {
+		t.Fatal("Get succeeded, want a timeout error")
+	}
+	if got := transport.count.Load(); got != int64(protocol.Retries)+1 {
+		t.Fatalf("Get attempts = %d, want %d", got, int64(protocol.Retries)+1)
+	}
+}

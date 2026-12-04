@@ -1,0 +1,140 @@
+# Selvage Tunnel
+
+Selvage Tunnel is a self-hosted **blind TLS tunnel**. The public server reads
+only the TLS ClientHello and SNI, then relays the encrypted bytes to a client
+that terminates tenant TLS locally. Tenant private keys never leave the client;
+only the API domain is terminated on the server.
+
+This is an independent implementation, wire-compatible with the OpenTunnel v1
+tunnel/bridge API. It is not affiliated with Anomaly, OpenTunnel, or OpenCode.
+
+> **Status: initial public source import.** Go and TypeScript tests are in
+> place, and CI runs both. The architecture below describes the implemented
+> shape.
+
+## Why
+
+- **Blind by design:** the relay does not parse or re-encrypt tenant HTTP.
+- **Self-hosted:** bring your own PostgreSQL, ACME CA, and DNS provider.
+- **Relay-first:** the relay is always available; P2P is an optional transport
+  for clients running on both ends and automatically falls back to the relay.
+- **Shared protocol:** the Go server, Go client, and TypeScript SDK speak the
+  same v1 wire protocol and are checked against the same test vectors.
+
+## How it works
+
+```text
+visitor ──TLS ClientHello──▶ :443 ──▶ SNI relay ──WSS bridge──▶ client
+                                                              │
+                                                              └─▶ local TLS
+                                                                  termination
+                                                                  └─▶ target
+```
+
+1. The server accepts a TLS connection and reads the ClientHello without
+   terminating tenant TLS.
+2. Connections for the API domain go to the HTTP API, WebSocket bridge, and
+   static site.
+3. Connections for a tunnel hostname are matched to a route and bridged to the
+   client that claimed that route.
+4. The client terminates TLS with its locally stored certificate and key, then
+   forwards plaintext to the configured target.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["Clients"]
+        V["Visitor / browser"]
+        GC["Go client / CLI"]
+        TS["TypeScript SDK"]
+        PH["Peer host"]
+        PJ["Peer join"]
+        TARGET["Local target"]
+    end
+
+    subgraph Server["Selvage Tunnel server"]
+        TLS["TLS entry<br/>PROXY + ClientHello / SNI"]
+        API["API TLS<br/>HTTP + WebSocket"]
+        RELAY["SNI relay<br/>bridge sessions"]
+        SVC["service<br/>tunnel state"]
+        STORE["store<br/>PostgreSQL"]
+        JOBS["jobs / issuer<br/>ACME or local CA"]
+        PEER["peer room<br/>signaling + relay"]
+        MESH["cluster / mesh<br/>multi-machine"]
+    end
+
+    subgraph External["External"]
+        PG[("PostgreSQL")]
+        CA["ACME CA / DNS"]
+    end
+
+    V -->|"TLS ClientHello"| TLS
+    TLS -->|"API domain"| API
+    TLS -->|"tunnel SNI"| RELAY
+    API <-->|"HTTP API / WSS"| GC
+    API <-->|"HTTP API / WSS"| TS
+    RELAY <-->|"bridge frames"| GC
+    RELAY <-->|"bridge frames"| TS
+    GC --> TARGET
+    TS --> TARGET
+
+    RELAY --> SVC
+    SVC <--> STORE
+    STORE <--> PG
+    SVC --> JOBS
+    JOBS --> CA
+
+    API --> PEER
+    PH <-->|"signaling / relay"| PEER
+    PJ <-->|"signaling / relay"| PEER
+    PH <-->|"ICE / QUIC"| PJ
+
+    RELAY <--> MESH
+```
+
+## Components
+
+| Component | Responsibility |
+| --- | --- |
+| Server | 443 SNI relay, HTTP API, bridge sessions, certificate jobs, optional cluster mesh |
+| Go client | Tunnel lifecycle, local key/CSR, certificate renewal, local TLS termination |
+| CLI | Profile/storage management, tunnel and route commands, optional service mode |
+| TypeScript SDK | Node client/protocol implementation sharing the same wire contracts |
+| P2P transport | Optional peer mode using ICE/QUIC, with mandatory relay fallback |
+| PostgreSQL | Tunnels, jobs, server certificates, rate limits, schema migrations |
+
+## Build and test
+
+```bash
+make gate
+```
+
+`make gate` runs `gofmt`, `go vet`, `go build`, `go test -race`, and the
+TypeScript typecheck/tests. PostgreSQL-backed tests use `TEST_DATABASE_URL`;
+without it they skip explicitly.
+
+## Security boundary
+
+- Tenant TLS is never terminated on the server.
+- Tenant private keys are generated and stored only by the client.
+- The server stores CSRs for renewal, not tenant private keys.
+- Visitor identity comes from the bridge `open.peer` message or a trusted PROXY
+  header; HTTP forwarding headers are not trusted.
+- P2P and relay paths keep the same trust properties and fall back without
+  exposing plaintext to the relay.
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
+
+## Compatibility
+
+- v1 bridge subprotocol: `opentunnel`.
+- The default product profile is `selvage-tunnel`; an `opentunnel` compatibility
+  profile preserves the v1 wire names where interoperability requires them.
+- P2P peer mode is additive and optional; anonymous visitors always use the
+  relay.
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for upstream protocol and
+test-vector attribution.

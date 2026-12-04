@@ -1,0 +1,390 @@
+package p2p
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/quic-go/quic-go"
+
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+)
+
+// iceQUIC is the "ice-quic" transport: ICE for the UDP path, QUIC for the
+// encrypted stream, and a mutual HMAC over the first stream.
+type iceQUIC struct{}
+
+// NewICEQUIC returns the first peer transport.
+func NewICEQUIC() Transport { return iceQUIC{} }
+
+func (iceQUIC) Name() string { return TransportICEQUIC }
+
+func (iceQUIC) Dial(ctx context.Context, cfg Config) (*Session, error) {
+	return establish(ctx, cfg, true)
+}
+
+func (iceQUIC) Accept(ctx context.Context, cfg Config) (*Session, error) {
+	return establish(ctx, cfg, false)
+}
+
+func establish(ctx context.Context, cfg Config, controlling bool) (*Session, error) {
+	cfg = cfg.withProtocolDefaults()
+	if cfg.Signal == nil {
+		return nil, ErrNoSignal
+	}
+	if len(cfg.Secret) == 0 {
+		return nil, ErrNoSecret
+	}
+	cert, err := selfSigned()
+	if err != nil {
+		return nil, fmt.Errorf("p2p: local certificate: %w", err)
+	}
+
+	// relay-first: the relay is established before the direct attempt. If the
+	// direct path fails or the peers do not agree on it, the already
+	// authenticated relay is used immediately.
+	var relayStream Stream
+	var relayConn net.Conn
+	var relaySAS string
+	var relayErr error
+	if cfg.Relay != nil {
+		relayCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
+		relayStream, relayConn, relaySAS, relayErr = openRelay(relayCtx, cfg, controlling, cert)
+		cancel()
+	} else {
+		relayErr = ErrNoRelay
+	}
+
+	directCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
+	directSession, directErr := openDirect(directCtx, cfg, controlling, cert)
+	cancel()
+	directOK := directErr == nil
+
+	useDirect, err := cfg.Signal.Path(ctx, directOK)
+	if err != nil {
+		if directSession != nil {
+			_ = directSession.Close()
+		}
+		closeRelay(relayStream, relayConn)
+		return nil, fmt.Errorf("p2p: path consensus: %w", err)
+	}
+	if useDirect {
+		if !directOK {
+			closeRelay(relayStream, relayConn)
+			return nil, fmt.Errorf("p2p: direct path was agreed but this side failed: %w", directErr)
+		}
+		// Keep the authenticated relay open on the direct path: it is the
+		// Session.Close, avoiding a race with the path exchange and room close.
+		directSession.relayStream = relayStream
+		directSession.relay = relayConn
+		return directSession, nil
+	}
+	if directSession != nil {
+		_ = directSession.Close()
+	}
+	if relayStream == nil {
+		return nil, joinErrors(directErr, relayErr)
+	}
+	return &Session{stream: relayStream, direct: false, sas: relaySAS, relay: relayConn}, nil
+}
+
+func joinErrors(directErr, relayErr error) error {
+	switch {
+	case directErr == nil:
+		return relayErr
+	case relayErr == nil:
+		return directErr
+	default:
+		return errors.Join(directErr, relayErr)
+	}
+}
+
+func closeRelay(stream Stream, conn net.Conn) {
+	if stream != nil {
+		_ = stream.Close()
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+// openDirect gathers ICE candidates, exchanges them through the signaler, runs
+// the QUIC handshake, and authenticates the peer. The local certificate is
+// generated once per session and used for both the direct and relay paths.
+func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Certificate) (*Session, error) {
+	options := []ice.AgentOption{
+		ice.WithUrls(cfg.URLs),
+		ice.WithPortRange(cfg.PortMin, cfg.PortMax),
+		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4}),
+		ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
+	}
+	if cfg.Net != nil {
+		options = append(options, ice.WithNet(cfg.Net))
+	}
+	agent, err := ice.NewAgentWithOptions(options...)
+	if err != nil {
+		return nil, fmt.Errorf("p2p: ice agent: %w", err)
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = agent.Close()
+		}
+	}()
+
+	var mu sync.Mutex
+	var candidates []string
+	if err := agent.OnCandidate(func(candidate ice.Candidate) {
+		if candidate == nil {
+			return
+		}
+		mu.Lock()
+		candidates = append(candidates, candidate.Marshal())
+		mu.Unlock()
+	}); err != nil {
+		return nil, err
+	}
+	if err := agent.GatherCandidates(); err != nil {
+		return nil, err
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		state, err := agent.GetGatheringState()
+		if err != nil {
+			return nil, err
+		}
+		if state == ice.GatheringStateComplete {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	mu.Lock()
+	localCandidates := append([]string(nil), candidates...)
+	mu.Unlock()
+
+	ufrag, pwd, err := agent.GetLocalUserCredentials()
+	if err != nil {
+		return nil, err
+	}
+	peer, err := cfg.Signal.Exchange(ctx, Offer{
+		Transport:  TransportICEQUIC,
+		Ufrag:      ufrag,
+		Pwd:        pwd,
+		Candidates: localCandidates,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if peer.Transport != "" && peer.Transport != TransportICEQUIC {
+		return nil, fmt.Errorf("%w: %q", ErrBadTransport, peer.Transport)
+	}
+	for _, raw := range peer.Candidates {
+		candidate, err := ice.UnmarshalCandidate(raw)
+		if err != nil {
+			continue
+		}
+		_ = agent.AddRemoteCandidate(candidate)
+	}
+
+	var conn *ice.Conn
+	if controlling {
+		if err := cfg.Signal.WaitReady(ctx); err != nil {
+			return nil, err
+		}
+		conn, err = agent.StartDial(peer.Ufrag, peer.Pwd)
+	} else {
+		conn, err = agent.StartAccept(peer.Ufrag, peer.Pwd)
+		if err == nil {
+			err = cfg.Signal.Ready(ctx)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	for {
+		pair, err := agent.GetSelectedCandidatePair()
+		if err != nil {
+			return nil, err
+		}
+		if pair != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+
+	packetConn := &icePacketConn{conn: conn}
+	tlsConfig := &tls.Config{
+		Certificates:       []tls.Certificate{cert},
+		NextProtos:         []string{cfg.ALPN},
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true, // self-signed; the pairing HMAC and SAS authenticate the peer
+	}
+	quicConfig := &quic.Config{
+		HandshakeIdleTimeout: cfg.directBudget(),
+		MaxIdleTimeout:       30 * time.Second,
+		KeepAlivePeriod:      2 * time.Second,
+	}
+	var stream Stream
+	var qconn *quic.Conn
+	var sas string
+	if controlling {
+		qconn, err = quic.Dial(ctx, packetConn, conn.RemoteAddr(), tlsConfig, quicConfig)
+		if err != nil {
+			return nil, fmt.Errorf("p2p: quic dial: %w", err)
+		}
+		s, err := qconn.OpenStreamSync(ctx)
+		if err != nil {
+			_ = qconn.CloseWithError(0, "")
+			return nil, err
+		}
+		stream = s
+		sas = sasCode(cfg.Secret, firstCertificate(qconn.ConnectionState().TLS.PeerCertificates), cfg.SASDomain)
+	} else {
+		listener, err := quic.Listen(packetConn, tlsConfig, quicConfig)
+		if err != nil {
+			return nil, fmt.Errorf("p2p: quic listen: %w", err)
+		}
+		defer func() { _ = listener.Close() }()
+		qconn, err = listener.Accept(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s, err := qconn.AcceptStream(ctx)
+		if err != nil {
+			_ = qconn.CloseWithError(0, "")
+			return nil, err
+		}
+		stream = s
+		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
+	}
+	if err := authenticate(ctx, stream, cfg.Secret, cfg.SASDomain, controlling); err != nil {
+		_ = stream.Close()
+		_ = qconn.CloseWithError(0, "")
+		return nil, authFailure(err)
+	}
+	success = true
+	return &Session{stream: stream, direct: true, sas: sas, conn: qconn, agent: agent}, nil
+}
+
+// openRelay dials the paired relay and wraps it in mutual TLS + the pairing
+// HMAC. The relay only sees TLS ciphertext.
+func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certificate) (Stream, net.Conn, string, error) {
+	raw, err := cfg.Relay(ctx)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	tlsConfig := &tls.Config{
+		Certificates:       []tls.Certificate{cert},
+		NextProtos:         []string{cfg.ALPN},
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true, // self-signed; the pairing HMAC and SAS authenticate the peer
+	}
+	var conn *tls.Conn
+	if controlling {
+		conn = tls.Client(raw, tlsConfig)
+	} else {
+		conn = tls.Server(raw, tlsConfig)
+	}
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, nil, "", fmt.Errorf("p2p: relay tls: %w", err)
+	}
+	var sas string
+	if controlling {
+		sas = sasCode(cfg.Secret, firstCertificate(conn.ConnectionState().PeerCertificates), cfg.SASDomain)
+	} else {
+		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
+	}
+	if err := authenticate(ctx, conn, cfg.Secret, cfg.SASDomain, controlling); err != nil {
+		_ = conn.Close()
+		return nil, nil, "", authFailure(err)
+	}
+	return conn, raw, sas, nil
+}
+
+func authFailure(err error) error {
+	if errors.Is(err, ErrAuthFailed) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrAuthFailed, err)
+}
+
+func firstCertificate(certs []*x509.Certificate) *x509.Certificate {
+	if len(certs) == 0 {
+		return nil
+	}
+	return certs[0]
+}
+
+type icePacketConn struct {
+	conn *ice.Conn
+}
+
+func (p *icePacketConn) ReadFrom(buffer []byte) (int, net.Addr, error) {
+	n, err := p.conn.Read(buffer)
+	return n, p.conn.RemoteAddr(), err
+}
+func (p *icePacketConn) WriteTo(buffer []byte, _ net.Addr) (int, error) {
+	return p.conn.Write(buffer)
+}
+func (p *icePacketConn) Close() error                       { return p.conn.Close() }
+func (p *icePacketConn) LocalAddr() net.Addr                { return p.conn.LocalAddr() }
+func (p *icePacketConn) SetDeadline(t time.Time) error      { return p.conn.SetDeadline(t) }
+func (p *icePacketConn) SetReadDeadline(t time.Time) error  { return p.conn.SetReadDeadline(t) }
+func (p *icePacketConn) SetWriteDeadline(t time.Time) error { return p.conn.SetWriteDeadline(t) }
+
+// SetReadBuffer and SetWriteBuffer satisfy quic-go's optional socket-buffer
+// interface. ice.Conn has no buffer controls, so these are no-ops; the
+// underlying UDP buffers keep their defaults.
+func (p *icePacketConn) SetReadBuffer(int) error  { return nil }
+func (p *icePacketConn) SetWriteBuffer(int) error { return nil }
+
+func selfSigned() (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("generate key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("generate serial: %w", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: protocol.DefaultBrand().Protocol.P2PCertCommonName},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("sign certificate: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("parse certificate: %w", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, nil
+}

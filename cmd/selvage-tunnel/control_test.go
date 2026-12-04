@@ -1,0 +1,47 @@
+//go:build unix
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRefusesRuntimeDirsOtherUsersControl(t *testing.T) {
+	root := t.TempDir()
+	uid := os.Getuid()
+
+	privateDir := filepath.Join(root, "private")
+	if err := os.Mkdir(privateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(privateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRuntimeDir(privateDir, uid); err != nil {
+		t.Fatalf("private dir: %v", err)
+	}
+	if err := checkRuntimeDir(privateDir, uid+1); err == nil {
+		t.Fatal("accepted a directory owned by another user")
+	}
+
+	openDir := filepath.Join(root, "open")
+	if err := os.Mkdir(openDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRuntimeDir(openDir, uid); err == nil {
+		t.Fatal("accepted a world-accessible directory")
+	}
+
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(privateDir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRuntimeDir(link, uid); err == nil {
+		t.Fatal("accepted a symlink")
+	}
+}

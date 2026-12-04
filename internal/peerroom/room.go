@@ -1,0 +1,239 @@
+package peerroom
+
+import (
+	"encoding/json"
+	"sync"
+	"time"
+
+	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
+)
+
+type room struct {
+	manager    *Manager
+	code       string
+	relayToken string
+
+	mu             sync.Mutex
+	creator        *peer
+	joiner         *peer
+	paired         bool
+	pairSent       bool
+	signalingAlive int
+	relay          [2]*relayPeer
+	relayCount     int
+	closed         bool
+	pairTimer      *time.Timer
+	lifeTimer      *time.Timer
+}
+
+func (r *room) join(peer *peer) (*room, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, false, errClosed
+	}
+	if r.creator != nil && r.joiner != nil {
+		return nil, false, errRoomFull
+	}
+	switch peer.role {
+	case peerproto.RoleCreator:
+		if r.creator != nil {
+			return nil, false, errRoleTaken
+		}
+		r.creator = peer
+	case peerproto.RoleJoiner:
+		if r.joiner != nil {
+			return nil, false, errRoleTaken
+		}
+		r.joiner = peer
+	default:
+		return nil, false, errInvalidRole
+	}
+	peer.room = r
+	r.signalingAlive++
+	newlyPaired := r.creator != nil && r.joiner != nil && !r.paired
+	if newlyPaired {
+		r.paired = true
+		if r.pairTimer != nil {
+			r.pairTimer.Stop()
+			r.pairTimer = nil
+		}
+	}
+	return r, newlyPaired, nil
+}
+
+func (r *room) pair() {
+	r.mu.Lock()
+	if r.closed || r.pairSent || r.creator == nil || r.joiner == nil {
+		r.mu.Unlock()
+		return
+	}
+	r.pairSent = true
+	creator, joiner := r.creator, r.joiner
+	common := peerproto.CommonTransports(creator.transports, joiner.transports)
+	r.mu.Unlock()
+
+	creatorJoined, err := json.Marshal(peerproto.Joined{
+		Type:       peerproto.TypeJoined,
+		Peer:       joiner.id,
+		Role:       peerproto.RoleCreator,
+		Transports: common,
+	})
+	if err != nil {
+		r.close(1011, "internal error")
+		return
+	}
+	joinerJoined, err := json.Marshal(peerproto.Joined{
+		Type:       peerproto.TypeJoined,
+		Peer:       creator.id,
+		Role:       peerproto.RoleJoiner,
+		Transports: common,
+	})
+	if err != nil {
+		r.close(1011, "internal error")
+		return
+	}
+	relay, err := json.Marshal(peerproto.Relay{
+		Type:     peerproto.TypeRelay,
+		Endpoint: "/api/peer/" + r.code + "/relay",
+		Token:    r.relayToken,
+	})
+	if err != nil {
+		r.close(1011, "internal error")
+		return
+	}
+	if !creator.enqueue(outbound{kind: outText, text: string(creatorJoined)}) ||
+		!creator.enqueue(outbound{kind: outText, text: string(relay)}) {
+		r.close(1011, "signaling queue is full")
+		return
+	}
+	if !joiner.enqueue(outbound{kind: outText, text: string(joinerJoined)}) ||
+		!joiner.enqueue(outbound{kind: outText, text: string(relay)}) {
+		r.close(1011, "signaling queue is full")
+		return
+	}
+}
+
+func (r *room) forward(from *peer, text string) {
+	r.mu.Lock()
+	if r.closed || !r.pairSent {
+		r.mu.Unlock()
+		return
+	}
+	var to *peer
+	if from == r.creator {
+		to = r.joiner
+	} else {
+		to = r.creator
+	}
+	r.mu.Unlock()
+	if to == nil || to.gone.Load() || to.closing.Load() {
+		return
+	}
+	if !to.enqueue(outbound{kind: outText, text: text}) {
+		r.close(1011, "signaling queue is full")
+	}
+}
+
+func (r *room) signalingGone() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if r.signalingAlive > 0 {
+		r.signalingAlive--
+	}
+	relayActive := r.relayCount > 0
+	alive := r.signalingAlive
+	r.mu.Unlock()
+	if alive == 0 && !relayActive {
+		r.close(1001, "peers disconnected")
+	}
+}
+
+func (r *room) validRelay(token string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.closed && r.relayCount < 2 && tokenEqual(token, r.relayToken)
+}
+
+func (r *room) attachRelay(relay *relayPeer, token string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return errClosed
+	}
+	if !tokenEqual(token, r.relayToken) {
+		return errInvalidRelay
+	}
+	if r.relayCount >= 2 {
+		return errRelayFull
+	}
+	relay.room = r
+	r.relay[r.relayCount] = relay
+	r.relayCount++
+	if r.relayCount == 2 {
+		first, second := r.relay[0], r.relay[1]
+		first.other.Store(second)
+		second.other.Store(first)
+		first.start()
+		second.start()
+	}
+	return nil
+}
+
+func (r *room) relayGone() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	r.close(1001, "relay disconnected")
+}
+
+func (r *room) close(code uint16, reason string) {
+	r.closeWithError("", "", code, reason)
+}
+
+func (r *room) closeWithError(errorCode, message string, closeCode uint16, reason string) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	creator, joiner := r.creator, r.joiner
+	firstRelay, secondRelay := r.relay[0], r.relay[1]
+	pairTimer, lifeTimer := r.pairTimer, r.lifeTimer
+	r.pairTimer, r.lifeTimer = nil, nil
+	r.signalingAlive = 0
+	r.mu.Unlock()
+
+	if pairTimer != nil {
+		pairTimer.Stop()
+	}
+	if lifeTimer != nil {
+		lifeTimer.Stop()
+	}
+	r.manager.remove(r)
+
+	messageOut := outbound{kind: outClose, code: closeCode, reason: reason}
+	if errorCode != "" {
+		body, err := json.Marshal(peerproto.PeerError{
+			Type:    peerproto.TypePeerError,
+			Code:    errorCode,
+			Message: message,
+		})
+		if err == nil {
+			messageOut = outbound{kind: outError, text: string(body), code: closeCode, reason: errorCode}
+		}
+	}
+	for _, peer := range []*peer{creator, joiner} {
+		peer.close(messageOut)
+	}
+	for _, relay := range []*relayPeer{firstRelay, secondRelay} {
+		relay.close(messageOut)
+	}
+}

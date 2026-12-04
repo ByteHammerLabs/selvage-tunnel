@@ -1,0 +1,33 @@
+{
+  "contract": {
+    "domain": "opentunnel.test",
+    "user_agent": "opentunnel/0.4.1"
+  },
+  "mysql": {
+    "user": "opentunnel",
+    "password": "opentunnel",
+    "database": "opentunnel"
+  },
+  "cli": {
+    "storage_dir": "opentunnel"
+  },
+  "protocol": {
+    "bridge_subprotocol": "opentunnel"
+  },
+  "brand": {
+    "upstream": {
+      "profile": "opentunnel",
+      "name": "opentunnel",
+      "display_name": "OpenTunnel",
+      "env_prefix": "OPENTUNNEL",
+      "user_agent_prefix": "opentunnel",
+      "sdk_user_agent_prefix": "opentunnel-sdk",
+      "default_api": "https://opentunnel.xyz",
+      "domain": "opentunnel.xyz",
+      "acme_email": "acme@opentunnel.xyz",
+      "metrics_prefix": "opentunnel",
+      "storage_dir": "opentunnel",
+      "analytics_source": "opentunnel"
+    }
+  }
+}

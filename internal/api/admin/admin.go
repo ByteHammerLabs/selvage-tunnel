@@ -1,0 +1,174 @@
+// The three /api/admin/* routes -- import, export, and stats -- plus bearer token
+// validation.
+//
+// When ADMIN_TOKEN is not configured, the assembly layer does not install this
+// package's implementation and the whole route group returns 404.
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"runtime"
+	"strings"
+
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/api"
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/crypto"
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/migration"
+	selvagenet "github.com/ByteHammerLabs/selvage-tunnel/internal/net"
+)
+
+// TokenAdmin holds only the token hash, never the plaintext token.
+type TokenAdmin struct {
+	// TokenHash is the lowercase hex SHA-256 of ADMIN_TOKEN.
+	TokenHash string
+	// Cluster is the cross-machine view; it is nil for a single machine.
+	Cluster *ClusterInfo
+}
+
+// ClusterInfo is the cross-machine snapshot used by /api/admin/stats.
+type ClusterInfo struct {
+	MachineID string
+	Region    string
+	// Address returns the currently advertised address; nil means no address.
+	Address func() *string
+	// View returns the mesh view of each machine.
+	View func() map[string]any
+}
+
+// Authorized rejects empty tokens and otherwise compares the hash in constant time.
+func (t TokenAdmin) Authorized(token string) bool {
+	return token != "" && crypto.TokenMatches(token, t.TokenHash)
+}
+
+// Handle processes an admin path with the /api/admin/ prefix removed; path may still
+// contain a query string. Unknown paths return 404 with no response body.
+func (t TokenAdmin) Handle(ctx context.Context, app *api.App, path string, body []byte) *api.Response {
+	target, query, _ := strings.Cut(path, "?")
+	switch target {
+	case "import":
+		return t.handleImport(ctx, app, query, body)
+	case "export":
+		return t.handleExport(ctx, app)
+	case "stats":
+		return t.handleStats(ctx, app)
+	}
+	return api.NewResponse(http.StatusNotFound)
+}
+
+// handleImport returns 400 for a parse or import failure. On success it invalidates
+// each imported tunnel's cache and returns 200.
+func (t TokenAdmin) handleImport(ctx context.Context, app *api.App, query string, body []byte) *api.Response {
+	var file migration.ExportFile
+	if err := json.Unmarshal(body, &file); err != nil {
+		return errorResponse(http.StatusBadRequest, err)
+	}
+	force := forceRequested(query)
+	summary, err := migration.Import(ctx, app.Service.Store, app.Service.Clock, app.Service.Domain, file, force)
+	if err != nil {
+		return errorResponse(http.StatusBadRequest, err)
+	}
+	for _, id := range summary.IDs {
+		_ = app.Service.Invalidate(ctx, id)
+	}
+	return api.JSONResponse(http.StatusOK, summary)
+}
+
+// handleExport streams the whole export body in chunks.
+func (t TokenAdmin) handleExport(ctx context.Context, app *api.App) *api.Response {
+	chunks := migration.Export(ctx, app.Service.Store, app.Service.Clock, migration.ExportPage)
+	response := api.NewResponse(http.StatusOK)
+	response.Header.Set("Content-Type", "application/json")
+	response.Stream = &chunkStream{chunks: chunks}
+	return response
+}
+
+// handleStats returns the six count values plus local bridge and connection counts.
+// With a cluster it also adds the `machine` and `cluster` objects; failures return 500.
+func (t TokenAdmin) handleStats(ctx context.Context, app *api.App) *api.Response {
+	counts, err := app.Service.Store.Counts(ctx)
+	if err != nil {
+		return errorResponse(http.StatusInternalServerError, err)
+	}
+	bridges := app.Service.BridgeCount()
+	connections := app.Stats.TunnelConnections.Load()
+	body := map[string]any{
+		"tunnels":            counts.Tunnels,
+		"deleted":            counts.Deleted,
+		"imported_unchanged": counts.ImportedUnchanged,
+		"alarms":             counts.Alarms,
+		"jobs_pending":       counts.JobsPending,
+		"jobs_failed":        counts.JobsFailed,
+		"bridges_attached":   bridges,
+		"tunnel_connections": connections,
+	}
+	if cluster := t.Cluster; cluster != nil {
+		machine := map[string]any{
+			"id":                 cluster.MachineID,
+			"region":             cluster.Region,
+			"address":            nil,
+			"bridges_attached":   bridges,
+			"tunnel_connections": connections,
+			"forwarded_out":      app.Stats.ForwardedOut.Load(),
+			"forwarded_in":       app.Stats.ForwardedIn.Load(),
+			"forward_failures":   app.Stats.ForwardFailures.Load(),
+			"tasks":              runtime.NumGoroutine(),
+			"fds":                nil,
+		}
+		if cluster.Address != nil {
+			machine["address"] = cluster.Address()
+		}
+		if fds, ok := selvagenet.OpenFDs(); ok {
+			machine["fds"] = fds
+		}
+		body["machine"] = machine
+		if cluster.View != nil {
+			body["cluster"] = cluster.View()
+		}
+	}
+	return api.JSONResponse(http.StatusOK, body)
+}
+
+// errorResponse returns an error body with a single "error" key.
+func errorResponse(status int, err error) *api.Response {
+	response := api.NewResponse(status)
+	response.Header.Set("Content-Type", "application/json")
+	text, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
+	if marshalErr != nil {
+		response.Body = []byte(`{"error":"internal error"}`)
+		return response
+	}
+	response.Body = text
+	return response
+}
+
+// forceRequested reports whether a query segment is exactly force=1. It splits on
+// `&` and does not URL-decode the value.
+func forceRequested(query string) bool {
+	for _, part := range strings.Split(query, "&") {
+		if part == "force=1" {
+			return true
+		}
+	}
+	return false
+}
+
+// chunkStream adapts the export channel to api.StreamBody. A closed channel becomes
+// io.EOF, and an export failure becomes that error.
+type chunkStream struct {
+	chunks <-chan migration.Chunk
+}
+
+// Next returns the next chunk. On export failure it returns the error and the caller
+// closes the connection.
+func (s *chunkStream) Next() ([]byte, error) {
+	chunk, ok := <-s.chunks
+	if !ok {
+		return nil, io.EOF
+	}
+	if chunk.Err != nil {
+		return nil, chunk.Err
+	}
+	return chunk.Bytes, nil
+}

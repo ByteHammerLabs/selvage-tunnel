@@ -1,0 +1,18 @@
+Selvage Tunnel
+Copyright (c) 2026 ByteHammerLabs
+
+This project is an independent implementation of the OpenTunnel v1
+tunnel/bridge protocol.
+
+Upstream protocol and wire-format reference:
+  OpenTunnel (anomalyco/opentunnel)
+  MIT License
+  Copyright (c) 2026 opentunnel
+  https://github.com/anomalyco/opentunnel
+
+The upstream MIT license and copyright notice apply to the protocol
+documentation, test vectors, and fixtures derived from that project.
+
+Third-party dependencies remain under their respective licenses. See
+go.mod / go.sum and clients/ts/package.json / package-lock.json for the
+dependency set. License texts are retained by the upstream packages.
