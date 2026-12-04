@@ -582,7 +582,7 @@ func (a *App) api(r *http.Request) *Response {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			response := NewResponse(http.StatusOK)
 			response.Header.Set("Content-Type", "application/json")
-			response.Body = []byte(openapiBody(a.Brand))
+			response.Body = []byte(openapiBody(a.brand()))
 			return response
 		}
 		return NewResponse(http.StatusNotFound)
