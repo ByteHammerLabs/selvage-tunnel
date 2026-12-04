@@ -1,0 +1,1087 @@
+package client
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+	"github.com/coder/websocket"
+)
+
+const (
+	maxConns        = 256
+	outboundQueue   = 256
+	inboundQueue    = 64
+	stalledTimeout  = 5 * time.Second
+	certCheckFresh  = 12 * time.Hour
+	certCheckDue    = time.Minute
+	renewalWindow   = 30 * 24 * time.Hour
+	certificatePoll = 2 * time.Second
+	eventQueue      = 1024
+)
+
+// Routes 对齐上游 `type Routes = BTreeMap<String, Route>`。
+type Routes map[string]protocol.Route
+
+// EventKind 对齐上游 `Event` 的变体标签。
+type EventKind string
+
+// 事件类型，取值与上游 serde kebab-case 一致。
+const (
+	EventConnecting         EventKind = "connecting"
+	EventConnected          EventKind = "connected"
+	EventDisconnected       EventKind = "disconnected"
+	EventReconnecting       EventKind = "reconnecting"
+	EventConnectionOpened   EventKind = "connection-opened"
+	EventConnectionClosed   EventKind = "connection-closed"
+	EventCertificateRenewed EventKind = "certificate-renewed"
+	EventStopped            EventKind = "stopped"
+)
+
+// Event 对齐上游 `enum Event`；用 Kind + 可选字段表达各变体。
+type Event struct {
+	Kind    EventKind
+	Attempt uint32
+	Session string
+	Routes  []string
+	Reason  string
+	DelayMS uint64
+	Conn    protocol.ConnID
+	Route   string
+	Peer    string
+	Error   *string
+	Expiry  string
+}
+
+// MarshalJSON 按变体输出与上游 serde 相同的字段集合。
+func (e Event) MarshalJSON() ([]byte, error) {
+	out := map[string]any{"type": e.Kind}
+	switch e.Kind {
+	case EventConnecting:
+		out["attempt"] = e.Attempt
+	case EventConnected:
+		out["session"] = e.Session
+		out["routes"] = e.Routes
+	case EventDisconnected:
+		out["reason"] = e.Reason
+	case EventReconnecting:
+		out["attempt"] = e.Attempt
+		out["delay_ms"] = e.DelayMS
+	case EventConnectionOpened:
+		out["conn"] = e.Conn
+		out["route"] = e.Route
+		out["peer"] = e.Peer
+	case EventConnectionClosed:
+		out["conn"] = e.Conn
+		out["route"] = e.Route
+		if e.Error != nil {
+			out["error"] = *e.Error
+		}
+	case EventCertificateRenewed:
+		out["expiry"] = e.Expiry
+	case EventStopped:
+		if e.Error != nil {
+			out["error"] = *e.Error
+		}
+	default:
+		return nil, fmt.Errorf("unknown event kind %q", e.Kind)
+	}
+	return json.Marshal(out)
+}
+
+// State 对齐上游 `enum State`。
+type State string
+
+// 状态取值，与上游 serde kebab-case 一致。
+const (
+	StateWaitingRoutes State = "waiting-routes"
+	StateConnecting    State = "connecting"
+	StateConnected     State = "connected"
+	StateReconnecting  State = "reconnecting"
+	StateStopped       State = "stopped"
+)
+
+// Status 对齐上游 `struct Status`。
+type Status struct {
+	State       State   `json:"state"`
+	Hostname    string  `json:"hostname"`
+	Routes      Routes  `json:"routes"`
+	Session     *string `json:"session"`
+	Connections int     `json:"connections"`
+	LastError   *string `json:"last_error"`
+	ConnectedAt *uint64 `json:"connected_at"`
+}
+
+// Tunnel 对齐上游 `struct Tunnel`：运行中的一条 tunnel，一次一条 bridge 会话，失败后退避重连。
+type Tunnel struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	api      *API
+	trust    *Trust
+	proxies  *ProxyConfig
+	identity *Identity
+	storage  *Storage
+	profile  string
+
+	acceptorMu sync.RWMutex
+	acceptor   *tls.Config
+
+	routesMu      sync.RWMutex
+	routes        Routes
+	routesChanged chan struct{}
+
+	statusMu sync.RWMutex
+	status   Status
+
+	events *eventBus
+
+	errMu sync.Mutex
+	err   error
+
+	readyOnce sync.Once
+	readyMu   sync.Mutex
+	readyDone chan struct{}
+	readyErr  error
+}
+
+// StartTunnel 对齐上游 `Tunnel::start`：校验 routes、建立本地 TLS acceptor、启动 supervisor 与续期。
+func startTunnel(api *API, trust *Trust, proxies *ProxyConfig, identity *Identity, routes Routes, storage *Storage, profile string) (*Tunnel, error) {
+	if err := validateRoutes(routes); err != nil {
+		return nil, err
+	}
+	acceptor, err := acceptorConfig(identity)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	tunnel := &Tunnel{
+		ctx:           ctx,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		api:           api,
+		trust:         trust,
+		proxies:       proxies,
+		identity:      identity,
+		storage:       storage,
+		profile:       profile,
+		acceptor:      acceptor,
+		routes:        cloneRoutes(routes),
+		routesChanged: make(chan struct{}, 1),
+		status: Status{
+			State:    StateConnecting,
+			Hostname: identity.Hostname,
+			Routes:   cloneRoutes(routes),
+		},
+		events:    newEventBus(eventQueue),
+		readyDone: make(chan struct{}),
+	}
+	go tunnel.refreshCertificate()
+	go tunnel.supervise()
+	return tunnel, nil
+}
+
+// SetRoutes 对齐上游 `set_routes`：只改 target 立即生效；增删名字会重新 attach。
+func (t *Tunnel) SetRoutes(routes Routes) error {
+	if err := validateRoutes(routes); err != nil {
+		return err
+	}
+	t.routesMu.Lock()
+	t.routes = cloneRoutes(routes)
+	t.routesMu.Unlock()
+	select {
+	case t.routesChanged <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Subscribe 对齐上游 `subscribe`：返回事件通道；接收方过慢时事件被丢弃。
+func (t *Tunnel) Subscribe() <-chan Event { return t.events.subscribe() }
+
+// Status 返回当前状态快照。
+func (t *Tunnel) Status() Status {
+	t.statusMu.RLock()
+	defer t.statusMu.RUnlock()
+	status := t.status
+	status.Routes = cloneRoutes(t.status.Routes)
+	if t.status.Session != nil {
+		session := *t.status.Session
+		status.Session = &session
+	}
+	if t.status.LastError != nil {
+		lastError := *t.status.LastError
+		status.LastError = &lastError
+	}
+	if t.status.ConnectedAt != nil {
+		connectedAt := *t.status.ConnectedAt
+		status.ConnectedAt = &connectedAt
+	}
+	return status
+}
+
+// Wait 对齐上游 `wait`：等待 tunnel 自己因致命错误停止；Close 之后返回 nil。
+func (t *Tunnel) Wait(ctx context.Context) error {
+	select {
+	case <-t.done:
+		t.errMu.Lock()
+		defer t.errMu.Unlock()
+		return t.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Ready 对齐上游 `Tunnel::ready`：首次 attach 成功后返回 nil；若首次 attach
+// 前遇到致命错误则返回该错误；ctx 取消时返回 ctx.Err()。后续断开不改变结果。
+func (t *Tunnel) Ready(ctx context.Context) error {
+	select {
+	case <-t.readyDone:
+		t.readyMu.Lock()
+		defer t.readyMu.Unlock()
+		return t.readyErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// markReady 记录首次 attach 的结果；多个 Ready 调用共享同一个结果。
+func (t *Tunnel) markReady(err error) {
+	t.readyOnce.Do(func() {
+		t.readyMu.Lock()
+		t.readyErr = err
+		t.readyMu.Unlock()
+		close(t.readyDone)
+	})
+}
+
+// Close 对齐上游 `close`：幂等停止并等待 supervisor 退出。
+func (t *Tunnel) Close() error {
+	t.cancel()
+	<-t.done
+	return nil
+}
+
+// supervise 对齐上游 `Supervisor::run`。
+func (t *Tunnel) supervise() {
+	var finalErr error
+	attempt := uint32(0)
+	for t.ctx.Err() == nil {
+		routes := t.currentRoutes()
+		if len(routes) == 0 {
+			t.setStatus(func(status *Status) {
+				status.State = StateWaitingRoutes
+				status.Routes = Routes{}
+			})
+			select {
+			case <-t.ctx.Done():
+			case <-t.routesChanged:
+			}
+			continue
+		}
+		t.setStatus(func(status *Status) { status.State = StateConnecting })
+		t.emit(Event{Kind: EventConnecting, Attempt: attempt})
+		end := t.session(routes)
+		t.setStatus(func(status *Status) {
+			status.Session = nil
+			status.Connections = 0
+		})
+		switch end.kind {
+		case endShutdown:
+			goto finished
+		case endRoutesChanged:
+			t.emit(Event{Kind: EventDisconnected, Reason: "routes changed"})
+			attempt = 0
+		case endFatal:
+			finalErr = end.err
+			goto finished
+		case endRetry:
+			if end.attached {
+				attempt = 0
+			}
+			slog.Warn("bridge session ended", "error", end.err)
+			reason := errorText(end.err)
+			t.emit(Event{Kind: EventDisconnected, Reason: reason})
+			delay := backoff(attempt)
+			attempt++
+			t.setStatus(func(status *Status) {
+				status.State = StateReconnecting
+				status.LastError = &reason
+			})
+			t.emit(Event{Kind: EventReconnecting, Attempt: attempt, DelayMS: uint64(delay / time.Millisecond)})
+			timer := time.NewTimer(delay)
+			select {
+			case <-t.ctx.Done():
+				timer.Stop()
+				goto finished
+			case <-timer.C:
+			}
+		}
+	}
+finished:
+	if t.ctx.Err() != nil {
+		finalErr = nil
+	}
+	t.errMu.Lock()
+	t.err = finalErr
+	t.errMu.Unlock()
+	var eventError *string
+	if finalErr != nil {
+		text := finalErr.Error()
+		eventError = &text
+	}
+	t.setStatus(func(status *Status) {
+		status.State = StateStopped
+		if eventError != nil {
+			status.LastError = eventError
+		}
+	})
+	t.emit(Event{Kind: EventStopped, Error: eventError})
+	if finalErr != nil {
+		t.markReady(finalErr)
+	} else {
+		t.markReady(&BridgeError{Message: "tunnel stopped before attaching"})
+	}
+	t.events.close()
+	close(t.done)
+}
+
+type endKind uint8
+
+const (
+	endShutdown endKind = iota
+	endRoutesChanged
+	endFatal
+	endRetry
+)
+
+type sessionEnd struct {
+	kind     endKind
+	err      error
+	attached bool
+}
+
+// session 对齐上游 `Supervisor::session`。
+func (t *Tunnel) session(routes Routes) sessionEnd {
+	names := routeNames(routes)
+	attachCtx, cancel := context.WithTimeout(t.ctx, protocol.ConnectTimeoutMS*time.Millisecond)
+	defer cancel()
+	socket, attached, err := t.attach(attachCtx, names)
+	if err != nil {
+		if t.ctx.Err() != nil {
+			return sessionEnd{kind: endShutdown}
+		}
+		var attach *AttachError
+		if errors.As(err, &attach) && protocol.IsFatalAttachError(attach.Code) {
+			return sessionEnd{kind: endFatal, err: err}
+		}
+		var invalidErr *InvalidError
+		if errors.As(err, &invalidErr) {
+			return sessionEnd{kind: endFatal, err: err}
+		}
+		if attachCtx.Err() == context.DeadlineExceeded {
+			return sessionEnd{kind: endRetry, err: &BridgeError{Message: "bridge attach timed out"}}
+		}
+		return sessionEnd{kind: endRetry, err: err}
+	}
+	t.setStatus(func(status *Status) {
+		status.State = StateConnected
+		status.Session = &attached.session
+		status.Routes = cloneRoutes(routes)
+		status.LastError = nil
+		now := uint64(time.Now().UnixMilli())
+		status.ConnectedAt = &now
+	})
+	t.emit(Event{Kind: EventConnected, Session: attached.session, Routes: names})
+	t.markReady(nil)
+	return t.sessionLoop(socket, attached, routes)
+}
+
+// attachedSession 对齐上游 `AttachedSession`。
+type attachedSession struct {
+	session     string
+	heartbeat   time.Duration
+	idleTimeout time.Duration
+}
+
+// attach 对齐上游 `Supervisor::attach`。
+func (t *Tunnel) attach(ctx context.Context, names []string) (*websocket.Conn, attachedSession, error) {
+	target := t.api.ConnectURL(t.identity.ID)
+	if target.Scheme == "" {
+		return nil, attachedSession{}, &NoAPIError{Message: t.api.brand.Render(t.api.brand.NoAPIError, Version)}
+	}
+	secure := target.Scheme == "wss"
+	client := bridgeHTTPClient(t.trust, t.proxies, secure)
+	socket, response, err := websocket.Dial(ctx, target.String(), &websocket.DialOptions{
+		HTTPClient:   client,
+		Subprotocols: []string{t.api.BridgeSubprotocol()},
+		HTTPHeader: http.Header{
+			"User-Agent": []string{t.api.UserAgent()},
+		},
+	})
+	if err != nil {
+		if response != nil {
+			body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+			_ = response.Body.Close()
+			return nil, attachedSession{}, &BridgeError{Message: fmt.Sprintf("%s (HTTP %d)", protocol.StatusMessage(uint16(response.StatusCode), string(body)), response.StatusCode)}
+		}
+		var invalidErr *InvalidError
+		if errors.As(err, &invalidErr) {
+			return nil, attachedSession{}, invalidErr
+		}
+		return nil, attachedSession{}, &BridgeError{Message: err.Error()}
+	}
+	// 数据帧是 4 字节 connID + ≤32 KiB payload；coder/websocket 默认 32 KiB
+	socket.SetReadLimit(int64(protocol.ConnIDSize + protocol.MaxPayloadSize))
+	message, err := protocol.MarshalNoHTML(protocol.ClientMessage{
+		Type:      "attach",
+		Token:     t.identity.Token,
+		Transport: protocol.TransportWS,
+		Routes:    names,
+		Client:    protocol.ClientInfo{Version: Version, MaxConns: maxConns},
+	})
+	if err != nil {
+		_ = socket.CloseNow()
+		return nil, attachedSession{}, &BridgeError{Message: err.Error()}
+	}
+	if err := socket.Write(ctx, websocket.MessageText, message); err != nil {
+		_ = socket.CloseNow()
+		return nil, attachedSession{}, &BridgeError{Message: err.Error()}
+	}
+	for {
+		kind, data, err := socket.Read(ctx)
+		if err != nil {
+			_ = socket.CloseNow()
+			return nil, attachedSession{}, &BridgeError{Message: err.Error()}
+		}
+		if kind != websocket.MessageText {
+			continue
+		}
+		decoded, decodeErr := protocol.DecodeServerMessage(string(data))
+		if decodeErr != nil || decoded == nil {
+			continue
+		}
+		switch decoded.Type {
+		case "attached":
+			return socket, attachedSession{
+				session:     decoded.Session,
+				heartbeat:   max(time.Duration(decoded.HeartbeatMS)*time.Millisecond, time.Second),
+				idleTimeout: max(time.Duration(decoded.IdleTimeoutMS)*time.Millisecond, 5*time.Second),
+			}, nil
+		case "attach_error":
+			_ = socket.CloseNow()
+			return nil, attachedSession{}, &AttachError{Code: decoded.Code}
+		}
+	}
+}
+
+type inboundItem struct {
+	data []byte
+	end  bool
+}
+
+type channel struct {
+	conn    protocol.ConnID
+	route   string
+	inbound chan inboundItem
+	cancel  context.CancelFunc
+}
+
+type channelResult struct {
+	conn  protocol.ConnID
+	route string
+	err   error
+}
+
+// sessionLoop 对齐上游会话循环。
+func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, routes Routes) sessionEnd {
+	ctx, cancel := context.WithCancel(t.ctx)
+	defer cancel()
+	defer func() { _ = socket.CloseNow() }()
+
+	control := make(chan []byte, 1024)
+	data := make(chan []byte, outboundQueue)
+	writerCtx, cancelWriter := context.WithCancel(ctx)
+	defer cancelWriter()
+	go func() {
+		for {
+			select {
+			case <-writerCtx.Done():
+				return
+			case message := <-control:
+				if err := socket.Write(writerCtx, websocket.MessageText, message); err != nil {
+					cancelWriter()
+					return
+				}
+			default:
+				select {
+				case <-writerCtx.Done():
+					return
+				case message := <-control:
+					if err := socket.Write(writerCtx, websocket.MessageText, message); err != nil {
+						cancelWriter()
+						return
+					}
+				case message := <-data:
+					if err := socket.Write(writerCtx, websocket.MessageBinary, message); err != nil {
+						cancelWriter()
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	type readResult struct {
+		kind websocket.MessageType
+		data []byte
+		err  error
+	}
+	reads := make(chan readResult, 1)
+	go func() {
+		for {
+			kind, payload, err := socket.Read(ctx)
+			select {
+			case reads <- readResult{kind: kind, data: payload, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	channels := make(map[protocol.ConnID]*channel)
+	results := make(chan channelResult, 256)
+	heartbeat := time.NewTicker(attached.heartbeat)
+	defer heartbeat.Stop()
+	lastReceived := time.Now()
+	names := routeNames(routes)
+
+	cleanup := func(err *string) {
+		for conn, item := range channels {
+			item.cancel()
+			t.emit(Event{Kind: EventConnectionClosed, Conn: conn, Route: item.route, Error: err})
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			cleanup(nil)
+			return sessionEnd{kind: endShutdown}
+		case result := <-reads:
+			lastReceived = time.Now()
+			if result.err != nil {
+				cleanup(nil)
+				var closeError *websocket.CloseError
+				if errors.As(result.err, &closeError) {
+					return sessionEnd{kind: endRetry, err: &BridgeError{Message: fmt.Sprintf("%d %s", closeError.Code, closeError.Reason)}, attached: true}
+				}
+				return sessionEnd{kind: endRetry, err: &BridgeError{Message: result.err.Error()}, attached: true}
+			}
+			switch result.kind {
+			case websocket.MessageBinary:
+				conn, payload, ok := protocol.DecodeDataFrame(result.data)
+				if !ok {
+					continue
+				}
+				item, exists := channels[conn]
+				if !exists {
+					continue
+				}
+				if !deliver(ctx, item.inbound, inboundItem{data: payload}) {
+					t.stalled(channels, conn, control)
+				}
+			case websocket.MessageText:
+				message, err := protocol.DecodeServerMessage(string(result.data))
+				if err != nil || message == nil {
+					continue
+				}
+				switch message.Type {
+				case "open":
+					t.handleOpen(ctx, message, routes, channels, control, data, results)
+				case "end":
+					if item, exists := channels[message.Conn]; exists {
+						if !deliver(ctx, item.inbound, inboundItem{end: true}) {
+							t.stalled(channels, message.Conn, control)
+						}
+					}
+				case "reset":
+					if item, exists := channels[message.Conn]; exists {
+						item.cancel()
+						delete(channels, message.Conn)
+						t.setStatus(func(status *Status) { status.Connections = len(channels) })
+						text := message.Code
+						t.emit(Event{Kind: EventConnectionClosed, Conn: message.Conn, Route: item.route, Error: &text})
+					}
+				case "ping":
+					sendControl(control, protocol.ClientMessage{Type: "pong", TimeSent: message.TimeSent})
+				case "drain":
+					cleanup(nil)
+					return sessionEnd{kind: endRetry, err: &BridgeError{Message: "server draining: " + message.Reason}, attached: true}
+				}
+			}
+		case result := <-results:
+			if item, exists := channels[result.conn]; exists {
+				item.cancel()
+				delete(channels, result.conn)
+				t.setStatus(func(status *Status) { status.Connections = len(channels) })
+				var text *string
+				if result.err != nil {
+					value := result.err.Error()
+					text = &value
+				}
+				t.emit(Event{Kind: EventConnectionClosed, Conn: result.conn, Route: item.route, Error: text})
+			}
+		case <-heartbeat.C:
+			if time.Since(lastReceived) > attached.idleTimeout {
+				cleanup(nil)
+				return sessionEnd{kind: endRetry, err: &BridgeError{Message: "bridge idle timeout"}, attached: true}
+			}
+			sendControl(control, protocol.ClientMessage{Type: "ping", TimeSent: uint64(time.Now().UnixMilli())})
+		case <-t.routesChanged:
+			next := t.currentRoutes()
+			if sameNames(next, names) {
+				t.setStatus(func(status *Status) { status.Routes = cloneRoutes(next) })
+				routes = next
+			} else {
+				cleanup(nil)
+				return sessionEnd{kind: endRoutesChanged}
+			}
+		}
+	}
+}
+
+// handleOpen 对齐上游 `ServerMessage::Open` 分支。
+func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage, routes Routes, channels map[protocol.ConnID]*channel, control chan []byte, data chan []byte, results chan channelResult) {
+	route, ok := protocol.RouteForSNI(message.SNI, t.identity.Hostname)
+	if !ok {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: message.Conn, Code: protocol.CodeUnknownRoute})
+		return
+	}
+	target, ok := routes[route]
+	if !ok {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: message.Conn, Code: protocol.CodeUnknownRoute})
+		return
+	}
+	if len(channels) >= maxConns {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: message.Conn, Code: protocol.CodeTooManyConnections})
+		return
+	}
+	var preamble []byte
+	if target.ProxyProtocol != nil {
+		header, err := protocol.ProxyHeader(*target.ProxyProtocol, message.Peer, message.SNI)
+		if err == nil {
+			preamble = header
+		}
+	}
+	channelCtx, cancel := context.WithCancel(ctx)
+	inbound := make(chan inboundItem, inboundQueue)
+	item := &channel{conn: message.Conn, route: route, inbound: inbound, cancel: cancel}
+	channels[message.Conn] = item
+	t.setStatus(func(status *Status) { status.Connections = len(channels) })
+	t.emit(Event{Kind: EventConnectionOpened, Conn: message.Conn, Route: route, Peer: message.Peer})
+	go runChannel(channelCtx, results, message.Conn, route, target.Target, preamble, t.currentAcceptor(), inbound, data, control)
+}
+
+// stalled 对齐上游 `Supervisor::stalled`。
+func (t *Tunnel) stalled(channels map[protocol.ConnID]*channel, conn protocol.ConnID, control chan []byte) {
+	item, exists := channels[conn]
+	if !exists {
+		return
+	}
+	item.cancel()
+	delete(channels, conn)
+	sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamIOError})
+	t.setStatus(func(status *Status) { status.Connections = len(channels) })
+	text := "local connection stalled"
+	t.emit(Event{Kind: EventConnectionClosed, Conn: conn, Route: item.route, Error: &text})
+}
+
+// runChannel 对齐上游 `run_channel`：本地 TLS 终止 + 目标 TCP + PROXY preamble。
+func runChannel(ctx context.Context, results chan channelResult, conn protocol.ConnID, route, target string, preamble []byte, tlsConfig *tls.Config, inbound chan inboundItem, data chan []byte, control chan []byte) {
+	result := func(err error) {
+		select {
+		case results <- channelResult{conn: conn, route: route, err: err}:
+		case <-ctx.Done():
+		}
+	}
+	bridge, server := newDuplex()
+	defer func() { _ = bridge.Close() }()
+	// bridge 的 raw 写侧 = 公共 TLS 的加密输入；TLS server 从另一侧解密。
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				_ = bridge.Close()
+				return
+			case item := <-inbound:
+				if item.end {
+					if closer, ok := bridge.(interface{ CloseWrite() error }); ok {
+						_ = closer.CloseWrite()
+					}
+					continue
+				}
+				if _, err := bridge.Write(item.data); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	tlsConn := tls.Server(server, tlsConfig)
+	dialer := &net.Dialer{}
+	upstream, err := dialer.DialContext(ctx, "tcp", target)
+	if err != nil {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamConnectFailed})
+		_ = tlsConn.Close()
+		result(fmt.Errorf("upstream connect failed: %w", err))
+		return
+	}
+	if tcp, ok := upstream.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
+	if len(preamble) > 0 {
+		if _, err := upstream.Write(preamble); err != nil {
+			_ = upstream.Close()
+			_ = tlsConn.Close()
+			sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamIOError})
+			result(err)
+			return
+		}
+	}
+	// TLS server -> raw bridge：把 TLS server 写出的加密字节帧化回 relay。
+	go func() {
+		buffer := make([]byte, protocol.MaxPayloadSize)
+		for {
+			read, err := bridge.Read(buffer)
+			if read > 0 {
+				frame := protocol.EncodeDataFrame(conn, buffer[:read])
+				select {
+				case data <- frame:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				sendControl(control, protocol.ClientMessage{Type: "end", Conn: conn})
+				return
+			}
+		}
+	}()
+	var readErr, writeErr error
+	var wait sync.WaitGroup
+	wait.Add(2)
+	// 公共 TLS 解出的明文 -> target；target EOF 时半关闭。
+	go func() {
+		defer wait.Done()
+		_, readErr = io.Copy(upstream, tlsConn)
+		if tcp, ok := upstream.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+	}()
+	// target -> 公共 TLS（加密后由上面的 goroutine 帧化）。
+	go func() {
+		defer wait.Done()
+		_, writeErr = io.Copy(tlsConn, upstream)
+		if closer, ok := any(tlsConn).(interface{ CloseWrite() error }); ok {
+			_ = closer.CloseWrite()
+		}
+	}()
+	wait.Wait()
+	_ = tlsConn.Close()
+	_ = upstream.Close()
+	if readErr != nil || writeErr != nil {
+		err := readErr
+		if err == nil {
+			err = writeErr
+		}
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamIOError})
+		result(err)
+		return
+	}
+	result(nil)
+}
+
+// deliver 对齐上游 `deliver`：队列满时最多等 5 秒。
+func deliver(ctx context.Context, queue chan inboundItem, item inboundItem) bool {
+	select {
+	case queue <- item:
+		return true
+	default:
+	}
+	timer := time.NewTimer(stalledTimeout)
+	defer timer.Stop()
+	select {
+	case queue <- item:
+		return true
+	case <-ctx.Done():
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func sendControl(control chan []byte, message protocol.ClientMessage) {
+	encoded, err := protocol.MarshalNoHTML(message)
+	if err != nil {
+		return
+	}
+	select {
+	case control <- encoded:
+	default:
+	}
+}
+
+// refreshCertificate 对齐上游 `refresh_certificate`。
+func (t *Tunnel) refreshCertificate() {
+	identity := t.identity
+	first := true
+	for {
+		if !first {
+			wait := certCheckFresh
+			if renewalDue(identity.CertificateExpiry) {
+				wait = certCheckDue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-t.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		first = false
+		info, err := t.api.Certificate(t.ctx, identity.Token, identity.ID)
+		if err != nil {
+			continue
+		}
+		if info.State.Type != protocol.CertificateReady || info.State.Certificate == identity.Certificate {
+			continue
+		}
+		renewed := *identity
+		renewed.Certificate = info.State.Certificate
+		renewed.Chain = info.State.Chain
+		renewed.CertificateExpiry = info.State.Expiry
+		acceptor, err := acceptorConfig(&renewed)
+		if err != nil {
+			slog.Warn("ignoring renewed certificate that does not match the key", "error", err)
+			continue
+		}
+		t.acceptorMu.Lock()
+		t.acceptor = acceptor
+		t.acceptorMu.Unlock()
+		if t.storage != nil {
+			if err := t.storage.Save(t.profile, &renewed); err != nil {
+				slog.Warn("failed to save renewed certificate", "error", err)
+			}
+		}
+		identity = &renewed
+		t.emit(Event{Kind: EventCertificateRenewed, Expiry: renewed.CertificateExpiry})
+	}
+}
+
+func (t *Tunnel) currentAcceptor() *tls.Config {
+	t.acceptorMu.RLock()
+	defer t.acceptorMu.RUnlock()
+	return t.acceptor
+}
+
+func (t *Tunnel) currentRoutes() Routes {
+	t.routesMu.RLock()
+	defer t.routesMu.RUnlock()
+	return cloneRoutes(t.routes)
+}
+
+func (t *Tunnel) setStatus(update func(*Status)) {
+	t.statusMu.Lock()
+	defer t.statusMu.Unlock()
+	update(&t.status)
+}
+
+func (t *Tunnel) emit(event Event) { t.events.send(event) }
+
+func validateRoutes(routes Routes) error {
+	for name, route := range routes {
+		if err := route.Validate(name); err != nil {
+			return &InvalidError{Message: err.Error()}
+		}
+	}
+	return nil
+}
+
+func cloneRoutes(routes Routes) Routes {
+	clone := make(Routes, len(routes))
+	for name, route := range routes {
+		clone[name] = route
+	}
+	return clone
+}
+
+func routeNames(routes Routes) []string {
+	names := make([]string, 0, len(routes))
+	for name := range routes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func sameNames(routes Routes, names []string) bool {
+	if len(routes) != len(names) {
+		return false
+	}
+	for _, name := range names {
+		if _, ok := routes[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func backoff(attempt uint32) time.Duration {
+	base := int64(protocol.ReconnectBackoffMinMS)
+	for i := uint32(0); i < attempt && i < 16; i++ {
+		base *= 2
+		if base >= protocol.ReconnectBackoffMaxMS {
+			base = protocol.ReconnectBackoffMaxMS
+			break
+		}
+	}
+	minimum := base / 2
+	if minimum < 1 {
+		minimum = 1
+	}
+	return time.Duration(minimum+int64(randInt64(base-minimum+1))) * time.Millisecond
+}
+
+func randInt64(limit int64) int64 {
+	if limit <= 1 {
+		return 0
+	}
+	return int64(time.Now().UnixNano()) % limit
+}
+
+func renewalDue(expiry string) bool {
+	milliseconds, ok := clock.ParseISO(expiry)
+	if !ok {
+		return true
+	}
+	now := uint64(time.Now().UnixMilli())
+	if milliseconds <= now {
+		return true
+	}
+	return time.Duration(milliseconds-now)*time.Millisecond < renewalWindow
+}
+
+func expired(expiry string) bool {
+	milliseconds, ok := clock.ParseISO(expiry)
+	if !ok {
+		return true
+	}
+	return milliseconds <= uint64(time.Now().UnixMilli())
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// eventBus 是上游 `tokio::sync::broadcast` 的简化实现：慢订阅者丢事件。
+type eventBus struct {
+	mu          sync.Mutex
+	subscribers map[chan Event]struct{}
+	capacity    int
+	closed      bool
+}
+
+func newEventBus(capacity int) *eventBus {
+	return &eventBus{subscribers: make(map[chan Event]struct{}), capacity: capacity}
+}
+
+func (bus *eventBus) subscribe() <-chan Event {
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
+	channel := make(chan Event, bus.capacity)
+	if bus.closed {
+		close(channel)
+		return channel
+	}
+	bus.subscribers[channel] = struct{}{}
+	return channel
+}
+
+func (bus *eventBus) send(event Event) {
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
+	for subscriber := range bus.subscribers {
+		select {
+		case subscriber <- event:
+		default:
+		}
+	}
+}
+
+func (bus *eventBus) close() {
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
+	if bus.closed {
+		return
+	}
+	bus.closed = true
+	for subscriber := range bus.subscribers {
+		close(subscriber)
+		delete(bus.subscribers, subscriber)
+	}
+}
+
+// duplexConn 是带半关闭的内存 net.Conn，用于本地 TLS 终止。
+type duplexConn struct {
+	reader *io.PipeReader
+	writer *io.PipeWriter
+	once   sync.Once
+}
+
+func newDuplex() (net.Conn, net.Conn) {
+	bridgeRead, tlsWrite := io.Pipe()
+	tlsRead, bridgeWrite := io.Pipe()
+	bridge := &duplexConn{reader: bridgeRead, writer: bridgeWrite}
+	server := &duplexConn{reader: tlsRead, writer: tlsWrite}
+	return bridge, server
+}
+
+func (c *duplexConn) Read(p []byte) (int, error)  { return c.reader.Read(p) }
+func (c *duplexConn) Write(p []byte) (int, error) { return c.writer.Write(p) }
+func (c *duplexConn) Close() error {
+	c.once.Do(func() {
+		_ = c.reader.Close()
+		_ = c.writer.Close()
+	})
+	return nil
+}
+func (c *duplexConn) CloseWrite() error { return c.writer.Close() }
+
+type duplexAddr struct{}
+
+func (duplexAddr) Network() string { return protocol.DefaultBrand().Name + "-duplex" }
+func (duplexAddr) String() string  { return protocol.DefaultBrand().Name + "-duplex" }
+
+func (c *duplexConn) LocalAddr() net.Addr              { return duplexAddr{} }
+func (c *duplexConn) RemoteAddr() net.Addr             { return duplexAddr{} }
+func (c *duplexConn) SetDeadline(time.Time) error      { return nil }
+func (c *duplexConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *duplexConn) SetWriteDeadline(time.Time) error { return nil }

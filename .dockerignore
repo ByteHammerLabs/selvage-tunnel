@@ -1,0 +1,12 @@
+.git
+.gitignore
+.worktrees
+.github
+.workbuddy
+docs
+clients
+skills
+spec
+*.log
+.env
+deploy/server.env

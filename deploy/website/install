@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+echo "Install the selvage-tunnel CLI from the release of your choice."

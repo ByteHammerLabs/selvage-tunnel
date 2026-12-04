@@ -1,0 +1,73 @@
+name: selvage-tunnel
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-selvage-tunnel}
+      POSTGRES_USER: ${POSTGRES_USER:-selvage-tunnel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      default:
+        ipv4_address: ${POSTGRES_IP:-172.31.0.10}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  server:
+    build:
+      context: .
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26-alpine}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3.22}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+        VERSION: ${IMAGE_TAG:-dev}
+    image: ${SERVER_IMAGE:-selvage-tunnel-server:dev}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - deploy/server.env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-selvage-tunnel}:${POSTGRES_PASSWORD:?}@${POSTGRES_IP:-172.31.0.10}:5432/${POSTGRES_DB:-selvage-tunnel}?sslmode=disable
+      TLS_LISTEN: 0.0.0.0:8443
+      HTTP_LISTEN: 0.0.0.0:8080
+      METRICS_LISTEN: 0.0.0.0:9090
+      WEBSITE_DIR: /app/website
+      LOCAL_CA_FILE: /var/lib/selvage-tunnel/ca.pem
+    ports:
+      - "${TLS_PORT:-443}:8443"
+      - "${HTTP_PORT:-80}:8080"
+      - "127.0.0.1:${METRICS_PORT:-9090}:9090"
+    volumes:
+      - ca:/var/lib/selvage-tunnel
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 90s
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+
+volumes:
+  pgdata:
+  ca:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${COMPOSE_SUBNET:-172.31.0.0/24}

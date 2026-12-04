@@ -8,9 +8,9 @@ only the API domain is terminated on the server.
 This is an independent implementation, wire-compatible with the OpenTunnel v1
 tunnel/bridge API. It is not affiliated with Anomaly, OpenTunnel, or OpenCode.
 
-> **Status: early bootstrap.** This repository is being initialized. Source
-> import, tests, CI, and detailed operator documentation will follow. The
-> architecture below describes the target shape.
+> **Status: initial public source import.** Go and TypeScript tests are in
+> place, and CI runs both. The architecture below describes the implemented
+> shape.
 
 ## Why
 
@@ -104,6 +104,16 @@ flowchart LR
 | P2P transport | Optional peer mode using ICE/QUIC, with mandatory relay fallback |
 | PostgreSQL | Tunnels, jobs, server certificates, rate limits, schema migrations |
 
+## Build and test
+
+```bash
+make gate
+```
+
+`make gate` runs `gofmt`, `go vet`, `go build`, `go test -race`, and the
+TypeScript typecheck/tests. PostgreSQL-backed tests use `TEST_DATABASE_URL`;
+without it they skip explicitly.
+
 ## Security boundary
 
 - Tenant TLS is never terminated on the server.
@@ -126,5 +136,5 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Upstream protocol and test-vector attribution will
-be included in `NOTICE` when the source import lands.
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for upstream protocol and
+test-vector attribution.

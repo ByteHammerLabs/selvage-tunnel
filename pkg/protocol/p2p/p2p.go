@@ -1,0 +1,209 @@
+// Package p2p is the public wire contract for the selvage-tunnel peer mode
+// the ICE/QUIC transport or the server room implementation.
+//
+// The v1 tunnel protocol is unchanged: these types live behind the separate
+// subprotocols "selvage-tunnel.p2p.v1" and "selvage-tunnel.p2p.relay.v1". The
+// upstream names remain accepted as legacy aliases so old peers keep working.
+package p2p
+
+import (
+	"crypto/rand"
+	"encoding/base32"
+	"encoding/hex"
+	"time"
+)
+
+const (
+	// CodeLength is the number of characters in a room code: 128 bits encoded
+	// with Crockford base32 without padding.
+	CodeLength = 26
+	// CodeAlphabet is the lowercase Crockford base32 alphabet (no i/l/o/u).
+	CodeAlphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+
+	// RoleCreator creates a room; RoleJoiner joins it.
+	RoleCreator = "creator"
+	RoleJoiner  = "joiner"
+
+	// TypeJoin is the first client message.
+	TypeJoin = "join"
+	// TypeJoined is the server's pairing response.
+	TypeJoined = "joined"
+	// TypeOffer is the creator's transport offer.
+	TypeOffer = "offer"
+	// TypeAnswer is the joiner's transport answer.
+	TypeAnswer = "answer"
+	// TypeReady says the controlled side is accepting.
+	TypeReady = "ready"
+	// TypePath is the controlling side's direct/relay decision.
+	TypePath = "path"
+	// TypeRelay is the server's relay endpoint.
+	TypeRelay = "relay"
+	// TypePeerError is a server-side room error.
+	TypePeerError = "peer_error"
+	// TypeClose ends the room/session.
+	TypeClose = "close"
+
+	// MaxSignalMessage is the signaling text-frame limit (64 KiB).
+	MaxSignalMessage = 64 * 1024
+	// MaxRelayFrame is the opaque relay binary-frame limit (32 KiB).
+	MaxRelayFrame = 32 * 1024
+	// MaxRooms is the in-memory room limit per server.
+	MaxRooms = 1024
+	// MaxTransports is the number of transport names accepted in join.
+	MaxTransports = 16
+	// MaxTransportName is the maximum transport name length in join.
+	MaxTransportName = 64
+	// MaxSignalingQueue is the per-peer outbound signaling queue length.
+	MaxSignalingQueue = 32
+	// JoinTimeout is how long the first join message may take.
+	JoinTimeout = 10 * time.Second
+	// PairTimeout is how long a room may wait for its second peer.
+	PairTimeout = 2 * time.Minute
+	// MaxLifetime is the maximum life of one room.
+	MaxLifetime = time.Hour
+)
+
+// Error codes carried by PeerError.Code.
+const (
+	CodeInvalidJoin    = "invalid_join"
+	CodeInvalidCode    = "invalid_code"
+	CodeRoleTaken      = "role_taken"
+	CodeRoomFull       = "room_full"
+	CodeTooManyRooms   = "too_many_rooms"
+	CodeInvalidMessage = "invalid_message"
+	CodePairTimeout    = "pair_timeout"
+	CodeRoomExpired    = "room_expired"
+	CodeInvalidRelay   = "invalid_relay_token"
+	CodeRelayFull      = "relay_full"
+	CodeInternal       = "internal"
+	CodeJoinTimeout    = "join_timeout"
+)
+
+// Client is the optional client metadata in Join.
+type Client struct {
+	Version string `json:"version,omitempty"`
+}
+
+// Join is the first client message on a room signaling socket.
+type Join struct {
+	Type       string   `json:"type"`
+	Role       string   `json:"role"`
+	Transports []string `json:"transports,omitempty"`
+	Client     Client   `json:"client,omitempty"`
+	// Token is reserved; v1 ignores it. The room code is the capability.
+	Token string `json:"token,omitempty"`
+}
+
+// Joined is sent to both peers after pairing. Peer is the other peer's ID.
+type Joined struct {
+	Type       string   `json:"type"`
+	Peer       string   `json:"peer"`
+	Role       string   `json:"role"`
+	Transports []string `json:"transports,omitempty"`
+}
+
+// Relay is the server's fallback endpoint and per-room token.
+type Relay struct {
+	Type     string `json:"type"`
+	Endpoint string `json:"endpoint"`
+	Token    string `json:"token"`
+}
+
+// PeerError is a server-side room error, followed by a WebSocket close.
+type PeerError struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message,omitempty"`
+}
+
+// Close ends the room/session.
+type Close struct {
+	Type   string `json:"type"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// Envelope is the minimal shape used to dispatch a signaling message without
+// interpreting the transport-specific payload.
+type Envelope struct {
+	Type string `json:"type"`
+}
+
+// RoleValid reports whether role is creator or joiner.
+func RoleValid(role string) bool {
+	return role == RoleCreator || role == RoleJoiner
+}
+
+// NewCode returns a fresh 128-bit room code in lowercase Crockford base32.
+func NewCode() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	encoding := base32.NewEncoding(CodeAlphabet).WithPadding(base32.NoPadding)
+	return encoding.EncodeToString(raw[:]), nil
+}
+
+// ValidCode reports whether code is a canonical-length lowercase Crockford
+// base32 room code. It intentionally does not require a particular last-byte
+// encoding; any 26-character string over the alphabet has at least 128 bits of
+// entropy.
+func ValidCode(code string) bool {
+	if len(code) != CodeLength {
+		return false
+	}
+	for index := 0; index < len(code); index++ {
+		if !isCodeCharacter(code[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCodeCharacter(character byte) bool {
+	for index := 0; index < len(CodeAlphabet); index++ {
+		if CodeAlphabet[index] == character {
+			return true
+		}
+	}
+	return false
+}
+
+// NewPeerID returns a 16-character lowercase hex display/log identifier. It is
+// not an authentication credential.
+func NewPeerID() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// CommonTransports returns the ordered intersection of creator and joiner,
+// preserving the creator's priority and dropping duplicate/empty names.
+func CommonTransports(creator, joiner []string) []string {
+	present := make(map[string]struct{}, len(joiner))
+	for _, name := range joiner {
+		if name != "" {
+			present[name] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(creator))
+	result := make([]string, 0, len(creator))
+	for _, name := range creator {
+		if name == "" {
+			continue
+		}
+		if _, duplicate := seen[name]; duplicate {
+			continue
+		}
+		seen[name] = struct{}{}
+		if _, ok := present[name]; !ok {
+			continue
+		}
+		result = append(result, name)
+		if len(result) == MaxTransports {
+			break
+		}
+	}
+	return result
+}

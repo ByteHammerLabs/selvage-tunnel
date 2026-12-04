@@ -1,0 +1,366 @@
+package peer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/p2p"
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/client"
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
+)
+
+type exchangeMessage struct {
+	Type string `json:"type"`
+	p2p.Offer
+}
+
+type readyMessage struct {
+	Type      string `json:"type"`
+	Transport string `json:"transport"`
+}
+
+type pathMessage struct {
+	Type   string `json:"type"`
+	Direct bool   `json:"direct"`
+}
+
+var errNoDirectTransport = errors.New("peer: no common direct transport")
+
+type signaler struct {
+	conn          *websocket.Conn
+	httpClient    *http.Client
+	base          *url.URL
+	wire          protocol.Protocol
+	role          string
+	direct        bool
+	relayEndpoint string
+	relayToken    string
+
+	sendMu     sync.Mutex
+	exchangeCh chan p2p.Offer
+	readyCh    chan struct{}
+	pathCh     chan pathMessage
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	errMu     sync.Mutex
+	err       error
+	closeOnce sync.Once
+}
+
+func dialSignaler(ctx context.Context, apiClient *client.Client, code string, creator bool, transports []string) (*signaler, error) {
+	base := apiClient.API().Base()
+	if base == nil {
+		return nil, &client.NoAPIError{Message: apiClient.Brand().Render(apiClient.Brand().NoAPIError, client.Version)}
+	}
+	target, secure := websocketTarget(base, "/api/peer/"+code+"/connect", nil)
+	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
+		HTTPClient:   apiClient.WebSocketHTTPClient(secure),
+		Subprotocols: []string{apiClient.Brand().Protocol.P2PSubprotocol, apiClient.Brand().Protocol.P2PLegacySubprotocol},
+	})
+	if err != nil {
+		if response != nil {
+			_ = response.Body.Close()
+			return nil, fmt.Errorf("peer: signaling websocket: %w (HTTP %d)", err, response.StatusCode)
+		}
+		return nil, fmt.Errorf("peer: signaling websocket: %w", err)
+	}
+	role := peerproto.RoleJoiner
+	if creator {
+		role = peerproto.RoleCreator
+	}
+	signaler := &signaler{
+		conn:       conn,
+		httpClient: apiClient.WebSocketHTTPClient(secure),
+		base:       base,
+		wire:       apiClient.Brand().Protocol,
+		role:       role,
+		exchangeCh: make(chan p2p.Offer, 1),
+		readyCh:    make(chan struct{}, 1),
+		pathCh:     make(chan pathMessage, 8),
+	}
+	if err := writeJSON(ctx, conn, peerproto.Join{
+		Type:       peerproto.TypeJoin,
+		Role:       role,
+		Transports: transports,
+		Client:     peerproto.Client{Version: client.Version},
+	}); err != nil {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("peer: join: %w", err)
+	}
+
+	var joined peerproto.Joined
+	var relay peerproto.Relay
+	haveJoined, haveRelay := false, false
+	for !haveJoined || !haveRelay {
+		messageType, data, err := conn.Read(ctx)
+		if err != nil {
+			_ = conn.CloseNow()
+			return nil, fmt.Errorf("peer: waiting for room: %w", err)
+		}
+		if messageType != websocket.MessageText {
+			_ = conn.CloseNow()
+			return nil, errors.New("peer: signaling returned a binary frame")
+		}
+		var envelope peerproto.Envelope
+		if err := json.Unmarshal(data, &envelope); err != nil {
+			_ = conn.CloseNow()
+			return nil, fmt.Errorf("peer: invalid signaling message: %w", err)
+		}
+		switch envelope.Type {
+		case peerproto.TypeJoined:
+			if err := json.Unmarshal(data, &joined); err != nil {
+				_ = conn.CloseNow()
+				return nil, fmt.Errorf("peer: invalid joined message: %w", err)
+			}
+			haveJoined = true
+		case peerproto.TypeRelay:
+			if err := json.Unmarshal(data, &relay); err != nil {
+				_ = conn.CloseNow()
+				return nil, fmt.Errorf("peer: invalid relay message: %w", err)
+			}
+			haveRelay = true
+		case peerproto.TypePeerError:
+			var peerError peerproto.PeerError
+			_ = json.Unmarshal(data, &peerError)
+			_ = conn.CloseNow()
+			return nil, fmt.Errorf("peer: %s: %s", peerError.Code, peerError.Message)
+		case peerproto.TypeClose:
+			_ = conn.CloseNow()
+			return nil, errors.New("peer: room closed")
+		}
+	}
+	if joined.Role != role {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("peer: server assigned role %q, want %q", joined.Role, role)
+	}
+	signaler.direct = joinedHas(joined.Transports, p2p.TransportICEQUIC)
+	signaler.relayEndpoint = relay.Endpoint
+	signaler.relayToken = relay.Token
+	signaler.ctx, signaler.cancel = context.WithCancel(ctx)
+	go signaler.readLoop()
+	return signaler, nil
+}
+
+func joinedHas(values []string, name string) bool {
+	for _, value := range values {
+		if value == name {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(ctx context.Context, conn *websocket.Conn, value any) error {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return conn.Write(writeCtx, websocket.MessageText, body)
+}
+
+func (s *signaler) send(value any) error {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	return s.conn.Write(ctx, websocket.MessageText, body)
+}
+
+func (s *signaler) readLoop() {
+	for {
+		messageType, data, err := s.conn.Read(s.ctx)
+		if err != nil {
+			s.fail(err)
+			return
+		}
+		if messageType != websocket.MessageText {
+			s.fail(errors.New("peer: signaling returned a binary frame"))
+			return
+		}
+		var envelope peerproto.Envelope
+		if err := json.Unmarshal(data, &envelope); err != nil {
+			s.fail(fmt.Errorf("peer: invalid signaling message: %w", err))
+			return
+		}
+		switch envelope.Type {
+		case peerproto.TypeOffer, peerproto.TypeAnswer:
+			var message exchangeMessage
+			if err := json.Unmarshal(data, &message); err != nil {
+				s.fail(fmt.Errorf("peer: invalid offer/answer: %w", err))
+				return
+			}
+			select {
+			case s.exchangeCh <- message.Offer:
+			default:
+				s.fail(errors.New("peer: duplicate offer/answer"))
+				return
+			}
+		case peerproto.TypeReady:
+			select {
+			case s.readyCh <- struct{}{}:
+			default:
+			}
+		case peerproto.TypePath:
+			var message pathMessage
+			if err := json.Unmarshal(data, &message); err != nil {
+				s.fail(fmt.Errorf("peer: invalid path message: %w", err))
+				return
+			}
+			select {
+			case s.pathCh <- message:
+			default:
+				s.fail(errors.New("peer: path queue is full"))
+				return
+			}
+		case peerproto.TypePeerError:
+			var peerError peerproto.PeerError
+			_ = json.Unmarshal(data, &peerError)
+			s.fail(fmt.Errorf("peer: %s: %s", peerError.Code, peerError.Message))
+			return
+		case peerproto.TypeClose:
+			var closeMessage peerproto.Close
+			_ = json.Unmarshal(data, &closeMessage)
+			if closeMessage.Reason != "" {
+				s.fail(fmt.Errorf("peer: closed: %s", closeMessage.Reason))
+			} else {
+				s.fail(errors.New("peer: closed"))
+			}
+			return
+		}
+	}
+}
+
+func (s *signaler) fail(err error) {
+	s.errMu.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.errMu.Unlock()
+	s.cancel()
+}
+
+func (s *signaler) failure() error {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	return context.Canceled
+}
+
+func (s *signaler) Exchange(ctx context.Context, local p2p.Offer) (p2p.Offer, error) {
+	if !s.direct {
+		return p2p.Offer{}, errNoDirectTransport
+	}
+	kind := peerproto.TypeAnswer
+	if s.role == peerproto.RoleCreator {
+		kind = peerproto.TypeOffer
+	}
+	if err := s.send(exchangeMessage{Type: kind, Offer: local}); err != nil {
+		return p2p.Offer{}, err
+	}
+	select {
+	case offer := <-s.exchangeCh:
+		return offer, nil
+	case <-ctx.Done():
+		return p2p.Offer{}, ctx.Err()
+	case <-s.ctx.Done():
+		return p2p.Offer{}, s.failure()
+	}
+}
+
+func (s *signaler) Ready(ctx context.Context) error {
+	if s.role != peerproto.RoleJoiner {
+		return nil
+	}
+	return s.send(readyMessage{Type: peerproto.TypeReady, Transport: p2p.TransportICEQUIC})
+}
+
+func (s *signaler) WaitReady(ctx context.Context) error {
+	select {
+	case <-s.readyCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return s.failure()
+	}
+}
+
+func (s *signaler) Path(ctx context.Context, direct bool) (bool, error) {
+	if err := s.send(pathMessage{Type: peerproto.TypePath, Direct: direct}); err != nil {
+		return false, err
+	}
+	select {
+	case report := <-s.pathCh:
+		return direct && report.Direct, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-s.ctx.Done():
+		return false, s.failure()
+	}
+}
+
+// Close detaches the signaling socket without sending the application close
+// message. The relay (if established) keeps the peer room alive; a signaling
+// close before the relay is established makes the server close the room.
+func (s *signaler) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.cancel()
+		_ = s.conn.Close(websocket.StatusNormalClosure, "")
+	})
+}
+
+func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
+	if s.relayEndpoint == "" || s.relayToken == "" {
+		return nil, p2p.ErrNoRelay
+	}
+	query := url.Values{"token": {s.relayToken}}
+	target, _ := websocketTarget(s.base, s.relayEndpoint, query)
+	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
+		HTTPClient:   s.httpClient,
+		Subprotocols: []string{s.wire.P2PRelaySubprotocol, s.wire.P2PLegacyRelaySubprotocol},
+	})
+	if err != nil {
+		if response != nil {
+			_ = response.Body.Close()
+			return nil, fmt.Errorf("peer: relay websocket: %w (HTTP %d)", err, response.StatusCode)
+		}
+		return nil, fmt.Errorf("peer: relay websocket: %w", err)
+	}
+	return newRelayConn(conn), nil
+}
+
+func websocketTarget(base *url.URL, path string, query url.Values) (string, bool) {
+	target := *base
+	switch target.Scheme {
+	case "https":
+		target.Scheme = "wss"
+	default:
+		target.Scheme = "ws"
+	}
+	target.Path = path
+	target.RawQuery = query.Encode()
+	target.Fragment = ""
+	return target.String(), target.Scheme == "wss"
+}
