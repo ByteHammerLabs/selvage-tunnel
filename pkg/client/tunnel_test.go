@@ -3,10 +3,14 @@ package client
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+	"github.com/coder/websocket"
 )
 
 func TestRenewalDue(t *testing.T) {
@@ -43,5 +47,35 @@ func TestConnectErrorsNameTheStatus(t *testing.T) {
 	want := "bridge error: Cloudflare 525: the SSL handshake with the server failed (HTTP 525)"
 	if err == nil || err.Error() != want {
 		t.Fatalf("error = %v, want %q", err, want)
+	}
+}
+
+// TestEndUsesOrderedDataQueue locks the PR-001 invariant: end is queued behind
+// this connection's data frames, never on the bypass control queue.
+func TestEndUsesOrderedDataQueue(t *testing.T) {
+	data := make(chan outboundFrame, 2)
+	control := make(chan []byte, 1)
+	data <- outboundFrame{kind: websocket.MessageBinary, payload: []byte("data")}
+	queueEnd(context.Background(), data, 9)
+
+	first := <-data
+	if first.kind != websocket.MessageBinary || string(first.payload) != "data" {
+		t.Fatalf("first frame = kind %v payload %q, want binary data", first.kind, first.payload)
+	}
+	second := <-data
+	if second.kind != websocket.MessageText {
+		t.Fatalf("end frame kind = %v, want text", second.kind)
+	}
+	var message protocol.ClientMessage
+	if err := json.Unmarshal(second.payload, &message); err != nil {
+		t.Fatalf("decoding the end message: %v", err)
+	}
+	if message.Type != "end" || message.Conn != 9 {
+		t.Fatalf("end message = %+v, want type=end conn=9", message)
+	}
+	select {
+	case message := <-control:
+		t.Fatalf("end used the bypass control queue: %s", message)
+	default:
 	}
 }
