@@ -139,7 +139,7 @@ func ServeConnection(app *App, conn net.Conn, source net.Addr) {
 }
 
 // ServeRedirect serves port 80 on a plaintext connection: health checks and redirects to HTTPS.
-func ServeRedirect(domain string, conn net.Conn) {
+func ServeRedirect(domain string, ready func(context.Context) error, conn net.Conn) {
 	listener := &oneConnListener{conn: conn, closed: make(chan struct{})}
 	finished := make(chan struct{})
 	var once sync.Once
@@ -147,6 +147,20 @@ func ServeRedirect(domain string, conn net.Conn) {
 	server := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/health" {
+				writeResponse(w, JSONResponse(http.StatusOK, map[string]bool{"ok": true}))
+				return
+			}
+			if r.URL.Path == "/readyz" {
+				if ready == nil {
+					writeResponse(w, JSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "readiness is not configured"}))
+					return
+				}
+				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				defer cancel()
+				if err := ready(ctx); err != nil {
+					writeResponse(w, JSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "not ready"}))
+					return
+				}
 				writeResponse(w, JSONResponse(http.StatusOK, map[string]bool{"ok": true}))
 				return
 			}

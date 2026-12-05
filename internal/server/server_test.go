@@ -163,6 +163,37 @@ func TestBuildDNSProviderBranches(t *testing.T) {
 	}
 }
 
+func TestValidateACMEConfig(t *testing.T) {
+	jwk, err := acme.GenerateAccountJWK()
+	if err != nil {
+		t.Fatalf("GenerateAccountJWK: %v", err)
+	}
+
+	valid := config.Default()
+	valid.ACMEEmail = "acme@example.com"
+	valid.ACMEURL = "https://acme.example/directory"
+	valid.ACMEEABKID = stringPtr("kid")
+	valid.ACMEEABHMACKey = stringPtr("hmac")
+	valid.ACMEAccountKeyJWK = &jwk
+	if err := validateACMEConfig(valid); err != nil {
+		t.Fatalf("valid ACME config: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*config.Config){
+		"missing email":       func(c *config.Config) { c.ACMEEmail = "" },
+		"bad URL":             func(c *config.Config) { c.ACMEURL = "not a URL" },
+		"missing EAB kid":     func(c *config.Config) { c.ACMEEABKID = nil },
+		"missing EAB hmac":    func(c *config.Config) { c.ACMEEABHMACKey = nil },
+		"missing account key": func(c *config.Config) { c.ACMEAccountKeyJWK = nil },
+	} {
+		cfg := valid
+		mutate(&cfg)
+		if err := validateACMEConfig(cfg); err == nil {
+			t.Fatalf("%s: validateACMEConfig accepted an incomplete config", name)
+		}
+	}
+}
+
 func TestNonEmptyFiltersBlankValues(t *testing.T) {
 	if nonEmpty(nil) != nil || nonEmpty(stringPtr("")) != nil {
 		t.Fatal("blank values must count as unset")
@@ -189,7 +220,10 @@ func TestHTTPListenOff(t *testing.T) {
 
 func TestMetricsSamplerFields(t *testing.T) {
 	st := store.TestStore(t)
-	server, err := WithStore(config.Default(), clock.NewSystem(), st)
+	cfg := config.Default()
+	cfg.WebsiteDir = t.TempDir()
+	cfg.Issuer = config.IssuerLocal
+	server, err := WithStore(cfg, clock.NewSystem(), st)
 	if err != nil {
 		t.Fatalf("WithStore: %v", err)
 	}
@@ -206,8 +240,7 @@ func TestMetricsSamplerFields(t *testing.T) {
 
 func TestServerFieldsAssembled(t *testing.T) {
 	st := store.TestStore(t)
-	cfg := config.Default()
-	cfg.WebsiteDir = t.TempDir()
+	cfg := acmeTestConfig(t)
 	server, err := WithStore(cfg, clock.NewSystem(), st)
 	if err != nil {
 		t.Fatalf("WithStore: %v", err)
@@ -221,8 +254,8 @@ func TestServerFieldsAssembled(t *testing.T) {
 	if server.LocalCA != nil {
 		t.Fatalf("LocalCA = %q, want nil under the ACME issuer", *server.LocalCA)
 	}
-	if server.Jobs.DNS != nil {
-		t.Fatalf("Jobs.DNS = %v, want no DNS provider without a Cloudflare token", server.Jobs.DNS)
+	if server.Jobs.DNS == nil {
+		t.Fatal("Jobs.DNS is nil, want the Cloudflare provider from the test config")
 	}
 	if got := cap(server.handshakes); got != maxHandshakes {
 		t.Fatalf("handshakes capacity = %d, want %d", got, maxHandshakes)
@@ -254,11 +287,32 @@ func TestWithStoreLocalCAIssuerExposesTheCertificate(t *testing.T) {
 
 func stringPtr(value string) *string { return &value }
 
+// acmeTestConfig returns a complete ACME configuration for assembly tests.
+// It never contacts the CA; startup validation only checks the shape.
+func acmeTestConfig(t *testing.T) config.Config {
+	t.Helper()
+	jwk, err := acme.GenerateAccountJWK()
+	if err != nil {
+		t.Fatalf("GenerateAccountJWK: %v", err)
+	}
+	cfg := config.Default()
+	cfg.WebsiteDir = t.TempDir()
+	cfg.ACMEEmail = "acme@example.com"
+	cfg.ACMEURL = "https://acme.example/directory"
+	cfg.ACMEEABKID = stringPtr("kid")
+	cfg.ACMEEABHMACKey = stringPtr("hmac")
+	cfg.ACMEAccountKeyJWK = &jwk
+	cfg.CloudflareZoneID = "zone"
+	cfg.CloudflareAPIToken = stringPtr("token")
+	return cfg
+}
+
 // TestAdminMountedOnlyWithAToken checks that only a non-empty ADMIN_TOKEN mounts admin.
 func TestAdminMountedOnlyWithAToken(t *testing.T) {
 	st := store.TestStore(t)
 	cfg := config.Default()
 	cfg.WebsiteDir = t.TempDir()
+	cfg.Issuer = config.IssuerLocal
 	withoutToken, err := WithStore(cfg, clock.NewSystem(), st)
 	if err != nil {
 		t.Fatalf("WithStore without token: %v", err)

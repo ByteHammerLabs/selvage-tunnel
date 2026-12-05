@@ -1,9 +1,12 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -163,7 +166,7 @@ func TestServeRedirectHealthAndLocation(t *testing.T) {
 		if err != nil {
 			return
 		}
-		ServeRedirect("selvage-tunnel.test", conn)
+		ServeRedirect("selvage-tunnel.test", nil, conn)
 	}()
 	client := &http.Client{
 		Transport:     &http.Transport{},
@@ -202,4 +205,25 @@ func TestServeRedirectHealthAndLocation(t *testing.T) {
 func testApp(t *testing.T) *App {
 	t.Helper()
 	return &App{Service: service.New("selvage-tunnel.test", nil, clock.NewSystem(), nil)}
+}
+
+func TestReadyz(t *testing.T) {
+	app := &App{}
+	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response := app.Handle(httptest.NewRecorder(), request)
+	if response.Status != http.StatusServiceUnavailable {
+		t.Fatalf("readyz without a probe = %d, want 503", response.Status)
+	}
+
+	app.Ready = func(context.Context) error { return errors.New("database down") }
+	response = app.Handle(httptest.NewRecorder(), request)
+	if response.Status != http.StatusServiceUnavailable {
+		t.Fatalf("readyz with a failing probe = %d, want 503", response.Status)
+	}
+
+	app.Ready = func(context.Context) error { return nil }
+	response = app.Handle(httptest.NewRecorder(), request)
+	if response.Status != http.StatusOK || string(response.Body) != `{"ok":true}` {
+		t.Fatalf("readyz = %d %q, want 200 {\"ok\":true}", response.Status, response.Body)
+	}
 }

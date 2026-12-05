@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -156,6 +157,26 @@ func (adapter issuerAdapter) Issue(
 // Stop cancels the in-flight attempt on the Acme branch; the Local branch is a no-op.
 func (adapter issuerAdapter) Stop() { adapter.inner.Stop() }
 
+// validateACMEConfig fails fast when ISSUER=acme cannot possibly issue
+// certificates. Upstream acme.rs requires EAB unconditionally; keep that parity
+// and make missing settings visible at startup instead of at first issuance.
+func validateACMEConfig(cfg config.Config) error {
+	if strings.TrimSpace(cfg.ACMEEmail) == "" {
+		return errors.New("ISSUER=acme requires ACME_EMAIL")
+	}
+	parsed, err := url.Parse(cfg.ACMEURL)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return fmt.Errorf("ACME_URL %q is not a valid http(s) URL", cfg.ACMEURL)
+	}
+	if nonEmpty(cfg.ACMEEABKID) == nil || nonEmpty(cfg.ACMEEABHMACKey) == nil {
+		return errors.New("ISSUER=acme requires ACME_EAB_KID and ACME_EAB_HMAC_KEY (ZeroSSL EAB); set both, or use ISSUER=local for a lab")
+	}
+	if err := acme.ValidateAccountKey(cfg.ACMEAccountKeyJWK); err != nil {
+		return fmt.Errorf("ISSUER=acme requires a valid ACME_ACCOUNT_KEY_JWK (%w); run `selvage-tunnel-server account-key` to generate one", err)
+	}
+	return nil
+}
+
 // buildDNSProvider follows the three config.dns_provider branches: Cloudflare
 // without a token or zone yields no provider, Exec without a hook fails, and
 // ChallTestSrv always has a provider. A nil return means issuance uses no DNS provider.
@@ -223,6 +244,11 @@ func WithStore(cfg config.Config, clk clock.Clock, st store.Store) (*Server, err
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Issuer == config.IssuerACME {
+		if err := validateACMEConfig(cfg); err != nil {
+			return nil, err
+		}
+	}
 	var publisher service.Publisher
 	if cfg.AnalyticsURL != nil && *cfg.AnalyticsURL != "" {
 		publisher = analytics.HTTP(clk, httpClient, *cfg.AnalyticsURL, cfg.AnalyticsToken).WithRegion(cfg.Region).WithSource(cfg.Brand.AnalyticsSource)
@@ -261,6 +287,9 @@ func WithStore(cfg config.Config, clk clock.Clock, st store.Store) (*Server, err
 		provider, err := buildDNSProvider(cfg, httpClient)
 		if err != nil {
 			return nil, err
+		}
+		if provider == nil {
+			return nil, errors.New("ISSUER=acme requires a DNS provider: set CLOUDFLARE_ZONE_ID and CLOUDFLARE_API_TOKEN, or DNS_PROVIDER=exec with DNS_HOOK")
 		}
 		dnsProvider = provider
 		poll := time.Duration(cfg.ACMEPollIntervalMS) * time.Millisecond
@@ -301,6 +330,15 @@ func WithStore(cfg config.Config, clk clock.Clock, st store.Store) (*Server, err
 	}
 
 	app := &api.App{Service: svc, Website: site, Brand: cfg.Brand}
+	app.Ready = func(ctx context.Context) error {
+		if !resolver.IsInstalled() {
+			return errors.New("the API certificate is not installed")
+		}
+		if _, err := st.Meta(ctx, "schema_version"); err != nil {
+			return fmt.Errorf("database readiness: %w", err)
+		}
+		return nil
+	}
 
 	var cl *cluster.Cluster
 	switch cfg.InternalListen {
@@ -643,7 +681,7 @@ func (s *Server) ServeHTTP(ctx context.Context, listener net.Listener) {
 				api.ServeConnection(app, conn, conn.RemoteAddr())
 				return
 			}
-			api.ServeRedirect(domain, conn)
+			api.ServeRedirect(domain, app.Ready, conn)
 		}()
 	}
 }
