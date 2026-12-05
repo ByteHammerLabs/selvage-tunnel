@@ -53,6 +53,9 @@ func (c *Cluster) ServeInternal(ctx context.Context, listener stdnet.Listener, s
 		peer, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
 		permit := releaseOnce(func() { <-unauthenticated })
 		go func() {
+			// The permit is a guard: every exit path must release the slot,
+			// including a panic or an early Mesh.Accept rejection.
+			defer permit()
 			if err := c.internalConnection(stream, peer, svc, permit); err != nil {
 				logDebug("internal connection ended", map[string]any{
 					"error": err.Error(),
@@ -70,6 +73,7 @@ func (c *Cluster) internalConnection(
 	svc *service.Service,
 	permit func(),
 ) error {
+	defer permit()
 	buffer := make([]byte, 0, 1024)
 	lineEnd, err := readHeader(stream, &buffer)
 	if err != nil {

@@ -599,7 +599,12 @@ func (s *Server) BindInternal() (net.Listener, error) {
 		return nil, fmt.Errorf("INTERNAL_LISTEN %s: %w", configured, err)
 	}
 	// Listen only on the private network; never bind every interface.
-	if (address.IP == nil || address.IP.IsUnspecified()) && s.Config.PrivateIP != nil {
+	// Upstream binds the configured address as-is; this is a deliberate hardening
+	// difference: a wildcard requires an explicit PRIVATE_IP.
+	if address.IP == nil || address.IP.IsUnspecified() {
+		if s.Config.PrivateIP == nil {
+			return nil, fmt.Errorf("INTERNAL_LISTEN %s binds all interfaces; set PRIVATE_IP or bind a private address", configured)
+		}
 		address.IP = s.Config.PrivateIP.AsSlice()
 	}
 	listener, err := selvagenet.Listen(address.String())

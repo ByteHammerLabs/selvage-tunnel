@@ -128,6 +128,24 @@ func TestReadHeaderRefusesOversized(t *testing.T) {
 	}
 }
 
+func TestInternalConnectionReleasesPermitOnMeshReject(t *testing.T) {
+	cluster := testCluster(t, "m1", clock.NewSystem())
+	stream, client := tcpPair(t)
+	defer func() { _ = stream.Close() }()
+	defer func() { _ = client.Close() }()
+	if _, err := client.Write([]byte(cluster.Mesh.Magic() + "bad\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	released := 0
+	err := cluster.internalConnection(stream, netip.MustParseAddrPort("127.0.0.1:1"), nil, func() { released++ })
+	if err == nil {
+		t.Fatal("internalConnection accepted a malformed mesh greeting")
+	}
+	if released != 1 {
+		t.Fatalf("permit released %d times, want 1", released)
+	}
+}
+
 // tcpPair creates a connected TCP pair on loopback for header reading (readHeader only accepts *net.TCPConn).
 func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
