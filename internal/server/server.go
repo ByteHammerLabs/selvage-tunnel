@@ -585,7 +585,7 @@ func (s *Server) serveAPI(accepted relay.Accepted, acceptor *cryptotls.Config) {
 		return
 	}
 	metrics.APIHandshake("ok")
-	api.ServeConnection(s.App, result.conn, accepted.Peer)
+	api.ServeConnection(s.App, result.conn, accepted.Peer, api.DefaultTimeouts())
 }
 
 // BindInternal binds the internal listener and records the address peers can use.
@@ -683,10 +683,10 @@ func (s *Server) ServeHTTP(ctx context.Context, listener net.Listener) {
 		}
 		go func() {
 			if mode == config.HTTPModeServe {
-				api.ServeConnection(app, conn, conn.RemoteAddr())
+				api.ServeConnection(app, conn, conn.RemoteAddr(), api.DefaultTimeouts())
 				return
 			}
-			api.ServeRedirect(domain, app.Ready, conn)
+			api.ServeRedirect(domain, app.Ready, api.DefaultRedirectTimeouts(), conn)
 		}()
 	}
 }

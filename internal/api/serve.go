@@ -18,6 +18,25 @@ import (
 // headerReadTimeout bounds how long reading request headers may take.
 const headerReadTimeout = 30 * time.Second
 
+// Timeouts are per-connection HTTP limits. The upstream hyper server relies on
+// the edge proxy for these; self-hosted deployments need explicit bounds.
+type Timeouts struct {
+	Read  time.Duration
+	Idle  time.Duration
+	Write time.Duration
+}
+
+// DefaultTimeouts bounds API bodies and idle HTTP/1.1/HTTP/2 connections while
+// leaving enough room for a 64 MiB admin import/export.
+func DefaultTimeouts() Timeouts {
+	return Timeouts{Read: 5 * time.Minute, Idle: 2 * time.Minute, Write: 5 * time.Minute}
+}
+
+// DefaultRedirectTimeouts bounds the plaintext health/redirect listener.
+func DefaultRedirectTimeouts() Timeouts {
+	return Timeouts{Read: 10 * time.Second, Idle: time.Minute, Write: 10 * time.Second}
+}
+
 // keepAliveInterval and keepAliveTimeout control HTTP/2 pings; a peer that
 // stops answering them is disconnected.
 const (
@@ -72,7 +91,7 @@ func addressIP(addr net.Addr) (netip.Addr, bool) {
 // The connection counts toward App.Shutdown. A connection accepted after draining
 // starts is only asked to close at shutdown, so it is not closed immediately after
 // connecting and losing its first request.
-func ServeConnection(app *App, conn net.Conn, source net.Addr) {
+func ServeConnection(app *App, conn net.Conn, source net.Addr, timeouts Timeouts) {
 	release := app.Shutdown.Connection()
 	defer release()
 	// Connections accepted after draining starts are only asked to close at the end.
@@ -101,6 +120,9 @@ func ServeConnection(app *App, conn net.Conn, source net.Addr) {
 			writeResponse(w, response)
 		}),
 		ReadHeaderTimeout: headerReadTimeout,
+		ReadTimeout:       timeouts.Read,
+		IdleTimeout:       timeouts.Idle,
+		WriteTimeout:      timeouts.Write,
 		// TLSConfig is nil: Serve assembles TLSNextProto for h2 automatically.
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout: keepAliveInterval,
@@ -139,7 +161,7 @@ func ServeConnection(app *App, conn net.Conn, source net.Addr) {
 }
 
 // ServeRedirect serves port 80 on a plaintext connection: health checks and redirects to HTTPS.
-func ServeRedirect(domain string, ready func(context.Context) error, conn net.Conn) {
+func ServeRedirect(domain string, ready func(context.Context) error, timeouts Timeouts, conn net.Conn) {
 	listener := &oneConnListener{conn: conn, closed: make(chan struct{})}
 	finished := make(chan struct{})
 	var once sync.Once
@@ -175,6 +197,9 @@ func ServeRedirect(domain string, ready func(context.Context) error, conn net.Co
 			writeResponse(w, response)
 		}),
 		ReadHeaderTimeout: headerReadTimeout,
+		ReadTimeout:       timeouts.Read,
+		IdleTimeout:       timeouts.Idle,
+		WriteTimeout:      timeouts.Write,
 		ConnState: func(_ net.Conn, state http.ConnState) {
 			if state == http.StateClosed || state == http.StateHijacked {
 				finish()
