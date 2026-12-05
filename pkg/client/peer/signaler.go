@@ -24,6 +24,13 @@ type exchangeMessage struct {
 	p2p.Offer
 }
 
+// sealedSignal is the v2 offer/answer envelope. The server sees only the
+// message type and the opaque AEAD blob.
+type sealedSignal struct {
+	Type   string `json:"type"`
+	Sealed []byte `json:"sealed"`
+}
+
 type readyMessage struct {
 	Type      string `json:"type"`
 	Transport string `json:"transport"`
@@ -43,6 +50,7 @@ type signaler struct {
 	wire          protocol.Protocol
 	role          string
 	version       p2p.Version
+	signalKey     [32]byte
 	direct        bool
 	relayEndpoint string
 	relayToken    string
@@ -59,7 +67,7 @@ type signaler struct {
 	closeOnce sync.Once
 }
 
-func dialSignaler(ctx context.Context, apiClient *client.Client, roomID string, creator bool, transports []string, version p2p.Version) (*signaler, error) {
+func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code string, creator bool, transports []string, version p2p.Version) (*signaler, error) {
 	base := apiClient.API().Base()
 	if base == nil {
 		return nil, &client.NoAPIError{Message: apiClient.Brand().Render(apiClient.Brand().NoAPIError, client.Version)}
@@ -96,6 +104,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID string, 
 		wire:       apiClient.Brand().Protocol,
 		role:       role,
 		version:    version,
+		signalKey:  peerproto.SignalKey(code, roomID),
 		exchangeCh: make(chan p2p.Offer, 1),
 		readyCh:    make(chan struct{}, 1),
 		pathCh:     make(chan pathMessage, 8),
@@ -212,13 +221,32 @@ func (s *signaler) readLoop() {
 		}
 		switch envelope.Type {
 		case peerproto.TypeOffer, peerproto.TypeAnswer:
-			var message exchangeMessage
-			if err := json.Unmarshal(data, &message); err != nil {
-				s.fail(fmt.Errorf("peer: invalid offer/answer: %w", err))
-				return
+			var offer p2p.Offer
+			if s.version == p2p.VersionV2 {
+				var message sealedSignal
+				if err := json.Unmarshal(data, &message); err != nil {
+					s.fail(fmt.Errorf("peer: invalid sealed offer/answer: %w", err))
+					return
+				}
+				plaintext, err := peerproto.OpenSignal(s.signalKey, message.Sealed)
+				if err != nil {
+					s.fail(fmt.Errorf("peer: opening sealed offer/answer: %w", err))
+					return
+				}
+				if err := json.Unmarshal(plaintext, &offer); err != nil {
+					s.fail(fmt.Errorf("peer: invalid offer/answer payload: %w", err))
+					return
+				}
+			} else {
+				var message exchangeMessage
+				if err := json.Unmarshal(data, &message); err != nil {
+					s.fail(fmt.Errorf("peer: invalid offer/answer: %w", err))
+					return
+				}
+				offer = message.Offer
 			}
 			select {
-			case s.exchangeCh <- message.Offer:
+			case s.exchangeCh <- offer:
 			default:
 				s.fail(errors.New("peer: duplicate offer/answer"))
 				return
@@ -284,8 +312,22 @@ func (s *signaler) Exchange(ctx context.Context, local p2p.Offer) (p2p.Offer, er
 	if s.role == peerproto.RoleCreator {
 		kind = peerproto.TypeOffer
 	}
-	if err := s.send(exchangeMessage{Type: kind, Offer: local}); err != nil {
-		return p2p.Offer{}, err
+	if s.version == p2p.VersionV2 {
+		plaintext, err := json.Marshal(local)
+		if err != nil {
+			return p2p.Offer{}, err
+		}
+		sealed, err := peerproto.SealSignal(s.signalKey, plaintext)
+		if err != nil {
+			return p2p.Offer{}, fmt.Errorf("peer: sealing offer/answer: %w", err)
+		}
+		if err := s.send(sealedSignal{Type: kind, Sealed: sealed}); err != nil {
+			return p2p.Offer{}, err
+		}
+	} else {
+		if err := s.send(exchangeMessage{Type: kind, Offer: local}); err != nil {
+			return p2p.Offer{}, err
+		}
 	}
 	select {
 	case offer := <-s.exchangeCh:

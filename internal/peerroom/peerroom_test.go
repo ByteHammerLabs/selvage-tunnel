@@ -24,7 +24,7 @@ var _ api.PeerHandler = (*peerroom.Manager)(nil)
 func newTestServer(t *testing.T, cfg peerroom.Config) (*peerroom.Manager, *httptest.Server) {
 	t.Helper()
 	manager := peerroom.NewManager(cfg)
-	server := httptest.NewServer(&api.App{Peer: manager})
+	server := httptest.NewServer(&api.App{Peer: manager, PeerAllowV1: true})
 	t.Cleanup(func() {
 		manager.Close()
 		server.Close()
@@ -581,4 +581,22 @@ func TestV1V2RoomsDoNotShareNamespace(t *testing.T) {
 	_ = v1Creator.Close(websocket.StatusNormalClosure, "")
 	_ = v2Creator.Close(websocket.StatusNormalClosure, "")
 	_ = v2Joiner.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestV2RoomCannotBeReused(t *testing.T) {
+	_, server := newTestServer(t, peerroom.Config{})
+	room, err := peerproto.NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	creator, joiner, _, _ := pairV2(t, server, room)
+	_ = creator.Close(websocket.StatusNormalClosure, "")
+	_ = joiner.Close(websocket.StatusNormalClosure, "")
+	time.Sleep(100 * time.Millisecond)
+	conn := mustDialV2(t, server, room)
+	join(t, conn, peerproto.RoleCreator, []string{"ice-quic"})
+	value := readJSON[peerproto.PeerError](t, conn)
+	if value.Code != peerproto.CodeRoomExpired {
+		t.Fatalf("reused room error = %+v", value)
+	}
 }

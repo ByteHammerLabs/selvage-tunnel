@@ -22,7 +22,7 @@ import (
 func newPeerServer(t *testing.T) (*httptest.Server, *client.Client) {
 	t.Helper()
 	manager := peerroom.NewManager(peerroom.Config{})
-	server := httptest.NewServer(&api.App{Peer: manager})
+	server := httptest.NewServer(&api.App{Peer: manager, PeerAllowV1: true})
 	t.Cleanup(func() {
 		manager.Close()
 		server.Close()
@@ -256,5 +256,35 @@ func TestPeerV2DoesNotLeakCode(t *testing.T) {
 	}
 	if !sawRelayAuth {
 		t.Fatalf("no v2 relay request was recorded: %+v", requests)
+	}
+}
+
+func TestPeerRejectsWrongExpectedSAS(t *testing.T) {
+	_, apiClient := newPeerServer(t)
+	code, err := peerclient.NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	config := peerclient.Config{
+		Client:       apiClient,
+		Transports:   []string{},
+		DirectBudget: 10 * time.Second,
+		ExpectedSAS:  "not-a-sas",
+	}
+	hostCh := make(chan error, 1)
+	go func() {
+		session, err := peerclient.Host(context.Background(), config, code)
+		if session != nil {
+			_ = session.Close()
+		}
+		hostCh <- err
+	}()
+	session, joinErr := peerclient.Join(context.Background(), config, code)
+	if session != nil {
+		_ = session.Close()
+	}
+	hostErr := <-hostCh
+	if hostErr == nil || joinErr == nil {
+		t.Fatalf("wrong expected SAS was accepted: host=%v join=%v", hostErr, joinErr)
 	}
 }

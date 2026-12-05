@@ -1,5 +1,6 @@
-// Package p2p is the public wire contract for the selvage-tunnel peer mode
-// the ICE/QUIC transport or the server room implementation.
+// Package p2p is the public wire contract for the selvage-tunnel peer mode.
+// It contains the shared wire types and the small v2 signaling AEAD helpers;
+// it does not import the ICE/QUIC transport or the server room implementation.
 //
 // The v1 tunnel protocol is unchanged: these types live behind the separate
 // subprotocols "selvage-tunnel.p2p.v1" and "selvage-tunnel.p2p.relay.v1". The
@@ -7,6 +8,8 @@
 package p2p
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -160,6 +163,51 @@ func RoomID(code string) (string, error) {
 	sum := sha256.Sum256([]byte(RoomIDLabel + ":" + code))
 	encoding := base32.NewEncoding(CodeAlphabet).WithPadding(base32.NoPadding)
 	return encoding.EncodeToString(sum[:16]), nil
+}
+
+// SignalKeyLabel domain-separates the v2 signaling-encryption key from the
+// pairing HMAC key.
+const SignalKeyLabel = "opentunnel.p2p.v2:signal"
+
+// SignalKey derives the v2 signaling AEAD key. The server does not know the
+// code or the room ID's preimage, so it cannot decrypt offer/answer metadata.
+func SignalKey(code, roomID string) [32]byte {
+	return sha256.Sum256([]byte(SignalKeyLabel + ":" + roomID + ":" + code))
+}
+
+// SealSignal encrypts one v2 offer/answer payload. The returned blob is
+// nonce || AES-256-GCM ciphertext.
+func SealSignal(key [32]byte, plaintext []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return aead.Seal(nonce, nonce, plaintext, nil), nil
+}
+
+// OpenSignal decrypts a v2 offer/answer payload.
+func OpenSignal(key [32]byte, sealed []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(sealed) < aead.NonceSize() {
+		return nil, errors.New("p2p: sealed signaling payload is short")
+	}
+	nonce := sealed[:aead.NonceSize()]
+	return aead.Open(nil, nonce, sealed[aead.NonceSize():], nil)
 }
 
 // NewCode returns a fresh 128-bit room code in lowercase Crockford base32.

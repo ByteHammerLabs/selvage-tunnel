@@ -493,6 +493,9 @@ type App struct {
 	Bridge   BridgeRunner
 	// Peer takes over connections after the /api/peer/** 101 response; nil returns 503.
 	Peer PeerHandler
+	// PeerAllowV1 keeps the legacy v1 pairing available. Production servers
+	// leave it false; v1 is not blind against a malicious control plane.
+	PeerAllowV1 bool
 	// Brand selects product-visible names (for example the OpenAPI title).
 	Brand protocol.Brand
 	// Ready is the readiness probe used by /readyz. nil makes the endpoint 503.
@@ -870,11 +873,16 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 		return TextResponse(http.StatusNotFound, "Peer room not found")
 	}
 	protocolConfig := a.brand().Protocol
-	var candidates []string
+	candidates := []string{protocolConfig.P2PSubprotocolV2}
 	if relay {
-		candidates = []string{protocolConfig.P2PRelaySubprotocolV2, protocolConfig.P2PRelaySubprotocol, protocolConfig.P2PLegacyRelaySubprotocol}
-	} else {
-		candidates = []string{protocolConfig.P2PSubprotocolV2, protocolConfig.P2PSubprotocol, protocolConfig.P2PLegacySubprotocol}
+		candidates = []string{protocolConfig.P2PRelaySubprotocolV2}
+	}
+	if a.PeerAllowV1 {
+		if relay {
+			candidates = append(candidates, protocolConfig.P2PRelaySubprotocol, protocolConfig.P2PLegacyRelaySubprotocol)
+		} else {
+			candidates = append(candidates, protocolConfig.P2PSubprotocol, protocolConfig.P2PLegacySubprotocol)
+		}
 	}
 	expected := "Expected " + strings.Join(candidates, " or ") + " WebSocket subprotocol"
 	chosen := selectSubprotocol(r, candidates...)
