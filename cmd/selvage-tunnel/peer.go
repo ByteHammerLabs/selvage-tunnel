@@ -54,6 +54,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	flags.Var(&stuns, "stun", "STUN/TURN URL (repeatable; default SELVAGE_P2P_STUN)")
 	flags.Var(&transports, "transport", "transport name (repeatable; default ice-quic)")
 	relayOnly := flags.Bool("relay-only", false, "force the relay path")
+	legacyPairing := flags.Bool("legacy-pairing", false, "use the legacy v1 pairing (not blind against a malicious server)")
 	directTimeout := flags.Duration("direct-timeout", 5*time.Second, "direct attempt budget")
 	portMin := flags.Uint("port-min", 0, "ICE UDP port range minimum (0 = system)")
 	portMax := flags.Uint("port-max", 0, "ICE UDP port range maximum (0 = system)")
@@ -85,17 +86,21 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 		_, _ = fmt.Fprintf(stderr, "room code: %s\n", code)
 		_, _ = fmt.Fprintln(stderr, "waiting for peer...")
 	} else if !peerproto.ValidCode(code) {
-		return fmt.Errorf("invalid room code %q", code)
+		return fmt.Errorf("invalid room code")
 	} else {
 		_, _ = fmt.Fprintf(stderr, "joining room %s...\n", code)
 	}
 	config := peerclient.Config{
-		Client:       apiClient,
-		STUN:         append([]string(nil), stuns...),
-		Transports:   selected,
-		DirectBudget: *directTimeout,
-		PortMin:      uint16(*portMin),
-		PortMax:      uint16(*portMax),
+		Client:        apiClient,
+		STUN:          append([]string(nil), stuns...),
+		Transports:    selected,
+		DirectBudget:  *directTimeout,
+		PortMin:       uint16(*portMin),
+		PortMax:       uint16(*portMax),
+		LegacyPairing: *legacyPairing,
+	}
+	if config.LegacyPairing {
+		_, _ = fmt.Fprintln(stderr, "warning: legacy v1 pairing is not blind against a malicious signaling/relay server")
 	}
 	if len(config.STUN) == 0 {
 		_, _ = fmt.Fprintln(stderr, "stun: (host candidates only)")

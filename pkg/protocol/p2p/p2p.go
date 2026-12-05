@@ -8,9 +8,23 @@ package p2p
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
+	"errors"
 	"time"
+)
+
+// Version is the peer-mode pairing protocol version.
+type Version string
+
+const (
+	// VersionV1 is the legacy pairing protocol. It is not blind against a
+	// malicious signaling/relay server; it remains for compatibility.
+	VersionV1 Version = "v1"
+	// VersionV2 separates the rendezvous room ID from the pairing secret and
+	// binds the pairing HMAC to the TLS exporter (see ADR-016).
+	VersionV2 Version = "v2"
 )
 
 const (
@@ -131,6 +145,21 @@ type Envelope struct {
 // RoleValid reports whether role is creator or joiner.
 func RoleValid(role string) bool {
 	return role == RoleCreator || role == RoleJoiner
+}
+
+// RoomIDLabel domain-separates the v2 rendezvous ID from the pairing secret.
+const RoomIDLabel = "opentunnel.p2p.v2:room"
+
+// RoomID derives the v2 rendezvous ID from a room code. The server only sees
+// this value; the code itself remains the pairing secret and never leaves the
+// two peers. The derivation is a preimage-resistant hash, not an encryption.
+func RoomID(code string) (string, error) {
+	if !ValidCode(code) {
+		return "", errors.New("p2p: invalid room code")
+	}
+	sum := sha256.Sum256([]byte(RoomIDLabel + ":" + code))
+	encoding := base32.NewEncoding(CodeAlphabet).WithPadding(base32.NoPadding)
+	return encoding.EncodeToString(sum[:16]), nil
 }
 
 // NewCode returns a fresh 128-bit room code in lowercase Crockford base32.

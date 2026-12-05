@@ -99,7 +99,11 @@ func NewManager(cfg Config) *Manager {
 }
 
 // Connect runs one signaling WebSocket from the first join through close.
-func (m *Manager) Connect(ctx context.Context, code string, conn net.Conn) {
+func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code string, conn net.Conn) {
+	if !validVersion(version) {
+		reject(conn, peerproto.CodeInvalidJoin, "invalid protocol version", 1008)
+		return
+	}
 	if !peerproto.ValidCode(code) {
 		reject(conn, peerproto.CodeInvalidCode, "invalid room code", 1008)
 		return
@@ -156,7 +160,7 @@ func (m *Manager) Connect(ctx context.Context, code string, conn net.Conn) {
 		rejectWriter(conn, writer, peerproto.CodeInternal, "internal error", 1011)
 		return
 	}
-	room, newlyPaired, err := m.register(code, peer)
+	room, newlyPaired, err := m.register(version, code, peer)
 	if err != nil {
 		peer.reject(err)
 		return
@@ -170,8 +174,8 @@ func (m *Manager) Connect(ctx context.Context, code string, conn net.Conn) {
 
 // Relay runs one side of the paired byte relay after the API has upgraded the
 // WebSocket. The token is revalidated here to close the race with ValidRelay.
-func (m *Manager) Relay(ctx context.Context, code, token string, conn net.Conn) {
-	if !m.ValidRelay(code, token) {
+func (m *Manager) Relay(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn) {
+	if !validVersion(version) || !m.ValidRelay(version, code, token) {
 		reject(conn, peerproto.CodeInvalidRelay, "invalid relay token", 1008)
 		return
 	}
@@ -181,7 +185,7 @@ func (m *Manager) Relay(ctx context.Context, code, token string, conn net.Conn) 
 		return
 	}
 	m.mu.Lock()
-	room := m.rooms[code]
+	room := m.rooms[roomKey(version, code)]
 	m.mu.Unlock()
 	if room == nil {
 		reject(conn, peerproto.CodeInvalidRelay, "invalid relay token", 1008)
@@ -197,8 +201,8 @@ func (m *Manager) Relay(ctx context.Context, code, token string, conn net.Conn) 
 
 // ValidRelay reports whether code/token may open a relay slot. The API uses it
 // before upgrading so an invalid token is a plain HTTP 404.
-func (m *Manager) ValidRelay(code, token string) bool {
-	if !peerproto.ValidCode(code) {
+func (m *Manager) ValidRelay(version peerproto.Version, code, token string) bool {
+	if !validVersion(version) || !peerproto.ValidCode(code) {
 		return false
 	}
 	m.mu.Lock()
@@ -206,7 +210,7 @@ func (m *Manager) ValidRelay(code, token string) bool {
 		m.mu.Unlock()
 		return false
 	}
-	room := m.rooms[code]
+	room := m.rooms[roomKey(version, code)]
 	m.mu.Unlock()
 	if room == nil {
 		return false
@@ -233,24 +237,25 @@ func (m *Manager) Close() {
 	}
 }
 
-func (m *Manager) register(code string, peer *peer) (*room, bool, error) {
+func (m *Manager) register(version peerproto.Version, code string, peer *peer) (*room, bool, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return nil, false, errClosed
 	}
-	room := m.rooms[code]
+	key := roomKey(version, code)
+	room := m.rooms[key]
 	if room == nil {
 		if len(m.rooms) >= m.cfg.MaxRooms {
 			m.mu.Unlock()
 			return nil, false, errTooManyRooms
 		}
-		created, err := newRoom(m, code, m.cfg)
+		created, err := newRoom(m, version, code, m.cfg)
 		if err != nil {
 			m.mu.Unlock()
 			return nil, false, errInternal
 		}
-		m.rooms[code] = created
+		m.rooms[key] = created
 		room = created
 	}
 	m.mu.Unlock()
@@ -259,21 +264,36 @@ func (m *Manager) register(code string, peer *peer) (*room, bool, error) {
 
 func (m *Manager) remove(room *room) {
 	m.mu.Lock()
-	if m.rooms[room.code] == room {
-		delete(m.rooms, room.code)
+	if m.rooms[room.key] == room {
+		delete(m.rooms, room.key)
 	}
 	m.mu.Unlock()
 }
 
-func newRoom(manager *Manager, code string, cfg Config) (*room, error) {
-	var raw [32]byte
+func roomKey(version peerproto.Version, code string) string {
+	return string(version) + ":" + code
+}
+
+func validVersion(version peerproto.Version) bool {
+	return version == peerproto.VersionV1 || version == peerproto.VersionV2
+}
+
+func newRoom(manager *Manager, version peerproto.Version, code string, cfg Config) (*room, error) {
+	var raw [64]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
 	}
+	creatorToken := hex.EncodeToString(raw[:32])
+	joinerToken := hex.EncodeToString(raw[32:])
+	if version == peerproto.VersionV1 {
+		joinerToken = creatorToken
+	}
 	room := &room{
-		manager:    manager,
-		code:       code,
-		relayToken: hex.EncodeToString(raw[:]),
+		manager:     manager,
+		key:         roomKey(version, code),
+		version:     version,
+		code:        code,
+		relayTokens: [2]string{creatorToken, joinerToken},
 	}
 	room.pairTimer = time.AfterFunc(cfg.PairTimeout, func() {
 		room.closeWithError(peerproto.CodePairTimeout, "pair timeout", 1008, "pair timeout")

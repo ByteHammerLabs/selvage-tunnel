@@ -9,9 +9,11 @@ import (
 )
 
 type room struct {
-	manager    *Manager
-	code       string
-	relayToken string
+	manager     *Manager
+	key         string
+	version     peerproto.Version
+	code        string
+	relayTokens [2]string
 
 	mu             sync.Mutex
 	creator        *peer
@@ -20,7 +22,6 @@ type room struct {
 	pairSent       bool
 	signalingAlive int
 	relay          [2]*relayPeer
-	relayCount     int
 	closed         bool
 	pairTimer      *time.Timer
 	lifeTimer      *time.Timer
@@ -93,22 +94,31 @@ func (r *room) pair() {
 		r.close(1011, "internal error")
 		return
 	}
-	relay, err := json.Marshal(peerproto.Relay{
+	creatorRelay, err := json.Marshal(peerproto.Relay{
 		Type:     peerproto.TypeRelay,
 		Endpoint: "/api/peer/" + r.code + "/relay",
-		Token:    r.relayToken,
+		Token:    r.relayTokens[0],
+	})
+	if err != nil {
+		r.close(1011, "internal error")
+		return
+	}
+	joinerRelay, err := json.Marshal(peerproto.Relay{
+		Type:     peerproto.TypeRelay,
+		Endpoint: "/api/peer/" + r.code + "/relay",
+		Token:    r.relayTokens[1],
 	})
 	if err != nil {
 		r.close(1011, "internal error")
 		return
 	}
 	if !creator.enqueue(outbound{kind: outText, text: string(creatorJoined)}) ||
-		!creator.enqueue(outbound{kind: outText, text: string(relay)}) {
+		!creator.enqueue(outbound{kind: outText, text: string(creatorRelay)}) {
 		r.close(1011, "signaling queue is full")
 		return
 	}
 	if !joiner.enqueue(outbound{kind: outText, text: string(joinerJoined)}) ||
-		!joiner.enqueue(outbound{kind: outText, text: string(relay)}) {
+		!joiner.enqueue(outbound{kind: outText, text: string(joinerRelay)}) {
 		r.close(1011, "signaling queue is full")
 		return
 	}
@@ -144,7 +154,7 @@ func (r *room) signalingGone() {
 	if r.signalingAlive > 0 {
 		r.signalingAlive--
 	}
-	relayActive := r.relayCount > 0
+	relayActive := r.relay[0] != nil || r.relay[1] != nil
 	alive := r.signalingAlive
 	r.mu.Unlock()
 	if alive == 0 && !relayActive {
@@ -155,7 +165,14 @@ func (r *room) signalingGone() {
 func (r *room) validRelay(token string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.closed && r.relayCount < 2 && tokenEqual(token, r.relayToken)
+	if r.closed {
+		return false
+	}
+	if r.version == peerproto.VersionV2 {
+		return (r.relay[0] == nil && tokenEqual(token, r.relayTokens[0])) ||
+			(r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]))
+	}
+	return (r.relay[0] == nil || r.relay[1] == nil) && tokenEqual(token, r.relayTokens[0])
 }
 
 func (r *room) attachRelay(relay *relayPeer, token string) error {
@@ -164,16 +181,34 @@ func (r *room) attachRelay(relay *relayPeer, token string) error {
 	if r.closed {
 		return errClosed
 	}
-	if !tokenEqual(token, r.relayToken) {
-		return errInvalidRelay
-	}
-	if r.relayCount >= 2 {
-		return errRelayFull
+	var slot int
+	if r.version == peerproto.VersionV2 {
+		switch {
+		case r.relay[0] == nil && tokenEqual(token, r.relayTokens[0]):
+			slot = 0
+		case r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]):
+			slot = 1
+		case tokenEqual(token, r.relayTokens[0]) || tokenEqual(token, r.relayTokens[1]):
+			return errRelayFull
+		default:
+			return errInvalidRelay
+		}
+	} else {
+		if !tokenEqual(token, r.relayTokens[0]) {
+			return errInvalidRelay
+		}
+		switch {
+		case r.relay[0] == nil:
+			slot = 0
+		case r.relay[1] == nil:
+			slot = 1
+		default:
+			return errRelayFull
+		}
 	}
 	relay.room = r
-	r.relay[r.relayCount] = relay
-	r.relayCount++
-	if r.relayCount == 2 {
+	r.relay[slot] = relay
+	if r.relay[0] != nil && r.relay[1] != nil {
 		first, second := r.relay[0], r.relay[1]
 		first.other.Store(second)
 		second.other.Store(first)

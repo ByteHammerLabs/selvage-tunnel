@@ -14,14 +14,32 @@ import (
 )
 
 type fakePeerHandler struct {
-	connects int
-	relays   int
-	valid    bool
+	connects    int
+	relays      int
+	valid       bool
+	wantVersion peerproto.Version
+	wantToken   string
+	seenVersion peerproto.Version
+	seenToken   string
 }
 
-func (f *fakePeerHandler) Connect(context.Context, string, net.Conn)       { f.connects++ }
-func (f *fakePeerHandler) Relay(context.Context, string, string, net.Conn) { f.relays++ }
-func (f *fakePeerHandler) ValidRelay(string, string) bool                  { return f.valid }
+func (f *fakePeerHandler) Connect(context.Context, peerproto.Version, string, net.Conn) {
+	f.connects++
+}
+func (f *fakePeerHandler) Relay(context.Context, peerproto.Version, string, string, net.Conn) {
+	f.relays++
+}
+func (f *fakePeerHandler) ValidRelay(version peerproto.Version, _ string, token string) bool {
+	f.seenVersion = version
+	f.seenToken = token
+	if f.wantVersion != "" && version != f.wantVersion {
+		return false
+	}
+	if f.wantToken != "" && token != f.wantToken {
+		return false
+	}
+	return f.valid
+}
 
 func peerTestServer(t *testing.T, handler PeerHandler) *httptest.Server {
 	t.Helper()
@@ -123,5 +141,64 @@ func TestPeerRelayRequiresSubprotocol(t *testing.T) {
 	}
 	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusUpgradeRequired {
 		t.Fatalf("status = %d", response.StatusCode)
+	}
+}
+
+func TestPeerConnectV2Subprotocol(t *testing.T) {
+	server := peerTestServer(t, &fakePeerHandler{})
+	code, _ := peerproto.NewCode()
+	target := server.URL + "/api/peer/" + code + "/connect"
+	headers := map[string]string{
+		"Upgrade":                "websocket",
+		"Connection":             "Upgrade",
+		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocolV2,
+	}
+	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing key status = %d", response.StatusCode)
+	}
+}
+
+func TestPeerRelayV2UsesAuthorization(t *testing.T) {
+	handler := &fakePeerHandler{
+		valid:       true,
+		wantVersion: peerproto.VersionV2,
+		wantToken:   "ok",
+	}
+	server := peerTestServer(t, handler)
+	code, _ := peerproto.NewCode()
+	target := server.URL + "/api/peer/" + code + "/relay"
+	headers := map[string]string{
+		"Upgrade":                "websocket",
+		"Connection":             "Upgrade",
+		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PRelaySubprotocolV2,
+		"Authorization":          "Bearer ok",
+	}
+	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing key status = %d", response.StatusCode)
+	}
+	if handler.seenVersion != peerproto.VersionV2 || handler.seenToken != "ok" {
+		t.Fatalf("seen version/token = %q/%q", handler.seenVersion, handler.seenToken)
+	}
+}
+
+func TestPeerRelayV2RejectsQueryToken(t *testing.T) {
+	handler := &fakePeerHandler{
+		valid:       true,
+		wantVersion: peerproto.VersionV2,
+		wantToken:   "ok",
+	}
+	server := peerTestServer(t, handler)
+	code, _ := peerproto.NewCode()
+	target := server.URL + "/api/peer/" + code + "/relay?token=ok"
+	headers := map[string]string{
+		"Upgrade":                "websocket",
+		"Connection":             "Upgrade",
+		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PRelaySubprotocolV2,
+	}
+	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d", response.StatusCode)
+	}
+	if handler.seenToken != "" {
+		t.Fatalf("v2 relay used the query token %q", handler.seenToken)
 	}
 }

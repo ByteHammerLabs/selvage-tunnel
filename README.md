@@ -5,7 +5,7 @@ only the TLS ClientHello and SNI, then relays the encrypted bytes to a client
 that terminates tenant TLS locally. Tenant private keys never leave the client;
 only the API domain is terminated on the server.
 
-This is an independent implementation, wire-compatible with the OpenTunnel v1
+This is an independent implementation, wire-compatible with the v1
 tunnel/bridge API.
 
 > **Status: initial public source import.** Go and TypeScript tests are in
@@ -152,8 +152,9 @@ without it they skip explicitly.
 - The server stores CSRs for renewal, not tenant private keys.
 - Visitor identity comes from the bridge `open.peer` message or a trusted PROXY
   header; HTTP forwarding headers are not trusted.
-- P2P and relay paths keep the same trust properties and fall back without
-  exposing plaintext to the relay.
+- P2P v2 (the default) keeps the relay's trust properties and falls back without
+  exposing plaintext to the relay. P2P v1 is legacy and only enabled explicitly
+  with `--legacy-pairing`; v1 is not blind against a malicious control plane.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 
@@ -162,8 +163,8 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 - v1 bridge subprotocol: `opentunnel`.
 - The default product profile is `selvage-tunnel`; an `opentunnel` compatibility
   profile preserves the v1 wire names where interoperability requires them.
-- P2P peer mode is additive and optional; anonymous visitors always use the
-  relay.
+- P2P peer mode is additive and optional; v2 is the default, v1 is legacy.
+  Anonymous visitors always use the relay.
 
 ## License
 
