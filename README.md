@@ -6,7 +6,7 @@ that terminates tenant TLS locally. Tenant private keys never leave the client;
 only the API domain is terminated on the server.
 
 This is an independent implementation, wire-compatible with the OpenTunnel v1
-tunnel/bridge API. It is not affiliated with Anomaly, OpenTunnel, or OpenCode.
+tunnel/bridge API.
 
 > **Status: initial public source import.** Go and TypeScript tests are in
 > place, and CI runs both. The architecture below describes the implemented
