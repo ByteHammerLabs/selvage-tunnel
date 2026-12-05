@@ -87,7 +87,7 @@ func TestServeConnectionServesHTTP11(t *testing.T) {
 		if err != nil {
 			return
 		}
-		ServeConnection(app, conn, conn.RemoteAddr())
+		ServeConnection(app, conn, conn.RemoteAddr(), DefaultTimeouts())
 	}()
 	client := &http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
@@ -124,7 +124,7 @@ func TestServeConnectionReleasesTokenAfterShutdown(t *testing.T) {
 		if err != nil {
 			return
 		}
-		ServeConnection(app, conn, conn.RemoteAddr())
+		ServeConnection(app, conn, conn.RemoteAddr(), DefaultTimeouts())
 	}()
 	client := &http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
@@ -166,7 +166,7 @@ func TestServeRedirectHealthAndLocation(t *testing.T) {
 		if err != nil {
 			return
 		}
-		ServeRedirect("selvage-tunnel.test", nil, conn)
+		ServeRedirect("selvage-tunnel.test", nil, DefaultRedirectTimeouts(), conn)
 	}()
 	client := &http.Client{
 		Transport:     &http.Transport{},
@@ -226,4 +226,22 @@ func TestReadyz(t *testing.T) {
 	if response.Status != http.StatusOK || string(response.Body) != `{"ok":true}` {
 		t.Fatalf("readyz = %d %q, want 200 {\"ok\":true}", response.Status, response.Body)
 	}
+}
+
+func TestServeConnectionReadTimeout(t *testing.T) {
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		ServeConnection(&App{}, server, nil, Timeouts{Read: 100 * time.Millisecond, Idle: time.Second, Write: time.Second})
+		close(done)
+	}()
+	if _, err := io.WriteString(client, "POST /api/tunnel HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"); err != nil {
+		t.Fatalf("writing the partial request: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeConnection did not enforce the body read timeout")
+	}
+	_ = client.Close()
 }
