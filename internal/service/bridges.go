@@ -135,6 +135,7 @@ func (s *Service) RegisterBridge(
 		Buffer:         s.buffer(),
 		channels:       make(map[uint32]*ChannelHandle),
 		txOpen:         true,
+		sendDone:       make(chan struct{}),
 	}
 	bridge.SeenAt.Store(now)
 	bridge.SentAt.Store(Ticks())
