@@ -104,7 +104,10 @@ func upload(
 				finish.Finish(service.OutcomeBridgeDisconnected, true)
 				return
 			}
-			link.Send(bridge.DataMessage(connID, payload, held))
+			if !link.Send(bridge.DataMessage(connID, payload, held)) {
+				finish.Finish(service.OutcomeBridgeDisconnected, true)
+				return
+			}
 			free <- result.buffer
 		}
 	}

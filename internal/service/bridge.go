@@ -384,8 +384,10 @@ type Bridge struct {
 	Visitors atomic.Int64
 
 	// txMu guards closing and delivery on Tx: sending after close would panic in Go.
-	txMu   sync.RWMutex
-	txOpen bool
+	txMu     sync.RWMutex
+	txOpen   bool
+	sendDone chan struct{}
+	sendWG   sync.WaitGroup
 
 	stateMu sync.Mutex
 	state   BridgeState
@@ -401,37 +403,88 @@ type Bridge struct {
 	Buffer *Budget
 }
 
+// releaseOutbound returns a message's held budget when it will never be written.
+func releaseOutbound(message Outbound) {
+	if message.Held != nil {
+		message.Held.Release()
+	}
+}
+
 // TrySend delivers without blocking and drops the message when the queue is full or closed.
 func (bridge *Bridge) TrySend(message Outbound) {
 	bridge.txMu.RLock()
 	defer bridge.txMu.RUnlock()
 	if !bridge.txOpen {
+		releaseOutbound(message)
 		return
 	}
 	select {
 	case bridge.Tx <- message:
 	default:
+		releaseOutbound(message)
 	}
 }
 
-// Send delivers with blocking; messages are dropped after the queue closes.
-func (bridge *Bridge) Send(message Outbound) {
+// Send delivers with blocking; a closing bridge releases Held and returns false.
+func (bridge *Bridge) Send(message Outbound) bool {
 	bridge.txMu.RLock()
-	defer bridge.txMu.RUnlock()
 	if !bridge.txOpen {
-		return
+		bridge.txMu.RUnlock()
+		releaseOutbound(message)
+		return false
 	}
-	bridge.Tx <- message
+	bridge.sendWG.Add(1)
+	tx := bridge.Tx
+	sendDone := bridge.sendDone
+	done := bridge.Done
+	bridge.txMu.RUnlock()
+	defer bridge.sendWG.Done()
+
+	select {
+	case tx <- message:
+		return true
+	case <-sendDone:
+		releaseOutbound(message)
+		return false
+	case <-done:
+		releaseOutbound(message)
+		return false
+	}
 }
 
+// CloseTx waits for in-flight senders, closes the queue, and drains queued
+// messages so their Held budgets are returned even if the writer stopped.
 func (bridge *Bridge) CloseTx() {
 	bridge.txMu.Lock()
-	defer bridge.txMu.Unlock()
 	if !bridge.txOpen {
+		bridge.txMu.Unlock()
 		return
 	}
 	bridge.txOpen = false
-	close(bridge.Tx)
+	if bridge.sendDone != nil {
+		close(bridge.sendDone)
+	}
+	bridge.txMu.Unlock()
+
+	bridge.sendWG.Wait()
+
+	bridge.txMu.Lock()
+	if bridge.Tx != nil {
+		close(bridge.Tx)
+	}
+	bridge.txMu.Unlock()
+
+	for {
+		select {
+		case message, ok := <-bridge.Tx:
+			if !ok {
+				return
+			}
+			releaseOutbound(message)
+		default:
+			return
+		}
+	}
 }
 
 // IsAttached reports whether this bridge is attached and not retired.
