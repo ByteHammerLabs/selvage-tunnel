@@ -11,6 +11,7 @@ import (
 
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/acme"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/cluster"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/config"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/dns"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/issuer"
@@ -36,6 +37,16 @@ func TestMaxConnectionsClamp(t *testing.T) {
 				t.Fatalf("maxConnectionsFor(%d, %v) = %d, want %d", test.memory, test.ok, got, test.want)
 			}
 		})
+	}
+}
+
+func TestBindInternalRefusesUnspecifiedWithoutPrivateIP(t *testing.T) {
+	server := &Server{
+		Config:  config.Config{InternalListen: "0.0.0.0:0"},
+		Cluster: &cluster.Cluster{},
+	}
+	if _, err := server.BindInternal(); err == nil || !strings.Contains(err.Error(), "PRIVATE_IP") {
+		t.Fatalf("BindInternal err = %v, want a PRIVATE_IP requirement", err)
 	}
 }
 
