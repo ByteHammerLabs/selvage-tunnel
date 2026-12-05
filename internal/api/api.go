@@ -469,12 +469,12 @@ type BridgeRunner interface {
 // 503, just as a nil Bridge does on /api/tunnel/**/connect.
 type PeerHandler interface {
 	// Connect runs one signaling socket. code is already percent-decoded.
-	Connect(ctx context.Context, code string, conn net.Conn)
+	Connect(ctx context.Context, version peerproto.Version, code string, conn net.Conn)
 	// Relay runs one paired byte-relay socket.
-	Relay(ctx context.Context, code, token string, conn net.Conn)
+	Relay(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn)
 	// ValidRelay lets the HTTP layer reject a bad token with 404 before the
 	// upgrade. Relay revalidates after the upgrade to close the race.
-	ValidRelay(code, token string) bool
+	ValidRelay(version peerproto.Version, code, token string) bool
 }
 
 // App is the shared HTTP state. Stats is held by value and accessed through a
@@ -870,27 +870,35 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 		return TextResponse(http.StatusNotFound, "Peer room not found")
 	}
 	protocolConfig := a.brand().Protocol
-	subprotocol := protocolConfig.P2PSubprotocol
-	legacy := protocolConfig.P2PLegacySubprotocol
-	expected := "Expected " + subprotocol + " or " + legacy + " WebSocket subprotocol"
+	var candidates []string
+	if relay {
+		candidates = []string{protocolConfig.P2PRelaySubprotocolV2, protocolConfig.P2PRelaySubprotocol, protocolConfig.P2PLegacyRelaySubprotocol}
+	} else {
+		candidates = []string{protocolConfig.P2PSubprotocolV2, protocolConfig.P2PSubprotocol, protocolConfig.P2PLegacySubprotocol}
+	}
+	expected := "Expected " + strings.Join(candidates, " or ") + " WebSocket subprotocol"
+	chosen := selectSubprotocol(r, candidates...)
+	version := peerproto.VersionV1
+	if chosen == protocolConfig.P2PSubprotocolV2 || chosen == protocolConfig.P2PRelaySubprotocolV2 {
+		version = peerproto.VersionV2
+	}
 	token := ""
 	if relay {
-		token = r.URL.Query().Get("token")
-		if !a.Peer.ValidRelay(code, token) {
+		if version == peerproto.VersionV2 {
+			token = bearerToken(r.Header.Get("Authorization"))
+		} else {
+			token = r.URL.Query().Get("token")
+		}
+		if !a.Peer.ValidRelay(version, code, token) {
 			return TextResponse(http.StatusNotFound, "Peer relay not found")
 		}
-		subprotocol = protocolConfig.P2PRelaySubprotocol
-		legacy = protocolConfig.P2PLegacyRelaySubprotocol
-		expected = "Expected " + subprotocol + " or " + legacy + " WebSocket subprotocol"
 	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		return TextResponse(http.StatusUpgradeRequired, "Expected WebSocket upgrade")
 	}
-	chosen := selectSubprotocol(r, subprotocol, legacy)
 	if chosen == "" {
 		return TextResponse(http.StatusUpgradeRequired, expected)
 	}
-	subprotocol = chosen
 	keys := r.Header.Values("Sec-WebSocket-Key")
 	if len(keys) == 0 {
 		return TextResponse(http.StatusBadRequest, "Missing Sec-WebSocket-Key")
@@ -908,7 +916,7 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Sec-WebSocket-Accept: " + accept + "\r\n" +
-		"Sec-WebSocket-Protocol: " + subprotocol + "\r\n\r\n"
+		"Sec-WebSocket-Protocol: " + chosen + "\r\n\r\n"
 	if _, err := buffered.WriteString(handshake); err != nil {
 		_ = conn.Close()
 		return nil
@@ -922,12 +930,22 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 	go func() {
 		defer func() { _ = conn.Close() }()
 		if relay {
-			handler.Relay(context.Background(), code, token, upgraded)
+			handler.Relay(context.Background(), version, code, token, upgraded)
 			return
 		}
-		handler.Connect(context.Background(), code, upgraded)
+		handler.Connect(context.Background(), version, code, upgraded)
 	}()
 	return nil
+}
+
+// bearerToken extracts a Bearer token without accepting other auth schemes.
+func bearerToken(value string) string {
+	const prefix = "bearer "
+	value = strings.TrimSpace(value)
+	if len(value) < len(prefix) || !strings.EqualFold(value[:len(prefix)], prefix) {
+		return ""
+	}
+	return strings.TrimSpace(value[len(prefix):])
 }
 
 // selectSubprotocol returns the first offered candidate, or the empty string.

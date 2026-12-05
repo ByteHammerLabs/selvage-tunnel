@@ -33,6 +33,9 @@ type Config struct {
 	// PortMin/PortMax restrict the ICE UDP port range; 0 lets the system pick.
 	PortMin uint16
 	PortMax uint16
+	// LegacyPairing forces the v1 pairing protocol. v1 is not blind against a
+	// malicious signaling/relay server; use it only for old peers.
+	LegacyPairing bool
 	// net is a test/lab-only transport.Net hook; production CLI users cannot
 	// set it because it is unexported.
 	net transport.Net
@@ -58,7 +61,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		return nil, errors.New("peer: client is required")
 	}
 	if !peerproto.ValidCode(code) {
-		return nil, fmt.Errorf("peer: invalid room code %q", code)
+		return nil, errors.New("peer: invalid room code")
 	}
 	urls, err := parseSTUN(cfg.STUN)
 	if err != nil {
@@ -68,7 +71,20 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	if transports == nil {
 		transports = []string{p2p.TransportICEQUIC}
 	}
-	signaler, err := dialSignaler(ctx, cfg.Client, code, creator, transports)
+	version := p2p.VersionV2
+	roomID, err := peerproto.RoomID(code)
+	if err != nil {
+		return nil, fmt.Errorf("peer: deriving the room ID: %w", err)
+	}
+	alpn := cfg.Client.Brand().Protocol.P2PALPNV2
+	sasDomain := cfg.Client.Brand().Protocol.P2PSASDomainV2
+	if cfg.LegacyPairing {
+		version = p2p.VersionV1
+		roomID = code
+		alpn = cfg.Client.Brand().Protocol.P2PALPN
+		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomain
+	}
+	signaler, err := dialSignaler(ctx, cfg.Client, roomID, creator, transports, version)
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +99,10 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		PortMin:      cfg.PortMin,
 		PortMax:      cfg.PortMax,
 		Net:          cfg.net,
-		ALPN:         cfg.Client.Brand().Protocol.P2PALPN,
-		SASDomain:    cfg.Client.Brand().Protocol.P2PSASDomain,
+		Version:      version,
+		RoomID:       roomID,
+		ALPN:         alpn,
+		SASDomain:    sasDomain,
 	}
 	var inner *p2p.Session
 	if creator {

@@ -28,10 +28,25 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
 )
 
 const (
 	TransportICEQUIC = "ice-quic"
+	// pairingExporterLabelV2 is the RFC 5705 exporter label used to bind the
+	// v2 pairing proof to the TLS session.
+	pairingExporterLabelV2 = "EXPORTER-opentunnel-p2p-v2"
+)
+
+// Version is the pairing protocol version.
+type Version = peerproto.Version
+
+const (
+	// VersionV1 is the legacy pairing protocol.
+	VersionV1 = peerproto.VersionV1
+	// VersionV2 separates the rendezvous ID from the secret and binds the
+	// pairing HMAC to the TLS exporter.
+	VersionV2 = peerproto.VersionV2
 )
 
 // Errors returned by the transport.
@@ -85,17 +100,31 @@ type Config struct {
 	DirectBudget time.Duration
 	// Net is an optional transport.Net for tests or custom networks.
 	Net transport.Net
+	// Version selects the pairing transcript. The zero value is v1 so older
+	// callers and tests keep their behavior.
+	Version Version
+	// RoomID is the public v2 rendezvous ID. It is ignored for v1.
+	RoomID string
 	// ALPN and SASDomain come from the brand protocol configuration.
 	ALPN      string
 	SASDomain string
 }
 
 func (c Config) withProtocolDefaults() Config {
+	brand := protocol.DefaultBrand()
 	if c.ALPN == "" {
-		c.ALPN = protocol.DefaultBrand().Protocol.P2PALPN
+		if c.Version == VersionV2 {
+			c.ALPN = brand.Protocol.P2PALPNV2
+		} else {
+			c.ALPN = brand.Protocol.P2PALPN
+		}
 	}
 	if c.SASDomain == "" {
-		c.SASDomain = protocol.DefaultBrand().Protocol.P2PSASDomain
+		if c.Version == VersionV2 {
+			c.SASDomain = brand.Protocol.P2PSASDomainV2
+		} else {
+			c.SASDomain = brand.Protocol.P2PSASDomain
+		}
 	}
 	return c
 }
@@ -308,6 +337,117 @@ func authenticate(ctx context.Context, stream Stream, secret []byte, domain stri
 		return err
 	}
 	want := pairingMAC(key, "dialer", acceptorNonce[:], dialerNonce[:])
+	if !hmac.Equal(got[:], want[:]) {
+		return ErrAuthFailed
+	}
+	return nil
+}
+
+// pairingKeyV2 is the v2 pairing key. The domain is the brand's v2 SAS domain;
+// the code remains the high-entropy secret.
+func pairingKeyV2(secret []byte, domain string) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write([]byte(":pairing:v2:"))
+	_, _ = h.Write(secret)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// writePairingField length-prefixes a transcript field so concatenation is
+// unambiguous.
+func writePairingField(w io.Writer, value []byte) {
+	var length [4]byte
+	binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+	_, _ = w.Write(length[:])
+	_, _ = w.Write(value)
+}
+
+// pairingTranscriptV2 binds the pairing proof to the public room ID, the
+// acceptor certificate, the TLS exporter, and both nonces. Both peers compute
+// the same transcript; a relay that terminates TLS has a different exporter on
+// each side, so the proof cannot be bridged.
+func pairingTranscriptV2(domain, roomID string, acceptor *x509.Certificate, exporter, dialerNonce, acceptorNonce []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("opentunnel.p2p.v2:transcript"))
+	writePairingField(h, []byte(domain))
+	writePairingField(h, []byte(roomID))
+	writePairingField(h, acceptor.Raw)
+	writePairingField(h, exporter)
+	writePairingField(h, dialerNonce)
+	writePairingField(h, acceptorNonce)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// authenticateV2 runs the mutual HMAC challenge with the v2 transcript. The
+// signature is intentionally separate from authenticate so v1 wire behavior is
+// untouched.
+func authenticateV2(ctx context.Context, stream Stream, secret []byte, domain, roomID string, controlling bool, acceptor *x509.Certificate, exporter []byte) error {
+	if roomID == "" {
+		return errors.New("p2p: v2 room ID is empty")
+	}
+	if acceptor == nil {
+		return errors.New("p2p: v2 acceptor certificate is missing")
+	}
+	if len(exporter) == 0 {
+		return errors.New("p2p: v2 TLS exporter is empty")
+	}
+	key := pairingKeyV2(secret, domain)
+	deadline := time.Now().Add(5 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = stream.SetDeadline(deadline)
+	defer func() { _ = stream.SetDeadline(time.Time{}) }()
+
+	var dialerNonce, acceptorNonce [32]byte
+	if controlling {
+		if _, err := rand.Read(dialerNonce[:]); err != nil {
+			return err
+		}
+		if _, err := stream.Write(dialerNonce[:]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(stream, acceptorNonce[:]); err != nil {
+			return err
+		}
+		var got [32]byte
+		if _, err := io.ReadFull(stream, got[:]); err != nil {
+			return err
+		}
+		transcript := pairingTranscriptV2(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
+		want := pairingMAC(key, "acceptor", transcript[:], nil)
+		if !hmac.Equal(got[:], want[:]) {
+			return ErrAuthFailed
+		}
+		reply := pairingMAC(key, "dialer", transcript[:], nil)
+		if _, err := stream.Write(reply[:]); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := io.ReadFull(stream, dialerNonce[:]); err != nil {
+		return err
+	}
+	if _, err := rand.Read(acceptorNonce[:]); err != nil {
+		return err
+	}
+	if _, err := stream.Write(acceptorNonce[:]); err != nil {
+		return err
+	}
+	transcript := pairingTranscriptV2(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
+	proof := pairingMAC(key, "acceptor", transcript[:], nil)
+	if _, err := stream.Write(proof[:]); err != nil {
+		return err
+	}
+	var got [32]byte
+	if _, err := io.ReadFull(stream, got[:]); err != nil {
+		return err
+	}
+	want := pairingMAC(key, "dialer", transcript[:], nil)
 	if !hmac.Equal(got[:], want[:]) {
 		return ErrAuthFailed
 	}

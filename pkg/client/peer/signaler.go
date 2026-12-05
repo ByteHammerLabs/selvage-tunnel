@@ -42,6 +42,7 @@ type signaler struct {
 	base          *url.URL
 	wire          protocol.Protocol
 	role          string
+	version       p2p.Version
 	direct        bool
 	relayEndpoint string
 	relayToken    string
@@ -58,15 +59,20 @@ type signaler struct {
 	closeOnce sync.Once
 }
 
-func dialSignaler(ctx context.Context, apiClient *client.Client, code string, creator bool, transports []string) (*signaler, error) {
+func dialSignaler(ctx context.Context, apiClient *client.Client, roomID string, creator bool, transports []string, version p2p.Version) (*signaler, error) {
 	base := apiClient.API().Base()
 	if base == nil {
 		return nil, &client.NoAPIError{Message: apiClient.Brand().Render(apiClient.Brand().NoAPIError, client.Version)}
 	}
-	target, secure := websocketTarget(base, "/api/peer/"+code+"/connect", nil)
+	protocolConfig := apiClient.Brand().Protocol
+	subprotocols := []string{protocolConfig.P2PSubprotocolV2}
+	if version == p2p.VersionV1 {
+		subprotocols = []string{protocolConfig.P2PSubprotocol, protocolConfig.P2PLegacySubprotocol}
+	}
+	target, secure := websocketTarget(base, "/api/peer/"+roomID+"/connect", nil)
 	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
 		HTTPClient:   apiClient.WebSocketHTTPClient(secure),
-		Subprotocols: []string{apiClient.Brand().Protocol.P2PSubprotocol, apiClient.Brand().Protocol.P2PLegacySubprotocol},
+		Subprotocols: subprotocols,
 	})
 	if err != nil {
 		if response != nil {
@@ -74,6 +80,10 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, code string, cr
 			return nil, fmt.Errorf("peer: signaling websocket: %w (HTTP %d)", err, response.StatusCode)
 		}
 		return nil, fmt.Errorf("peer: signaling websocket: %w", err)
+	}
+	if !allowedSignalSubprotocol(conn.Subprotocol(), version, protocolConfig) {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("peer: signaling selected subprotocol %q", conn.Subprotocol())
 	}
 	role := peerproto.RoleJoiner
 	if creator {
@@ -85,6 +95,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, code string, cr
 		base:       base,
 		wire:       apiClient.Brand().Protocol,
 		role:       role,
+		version:    version,
 		exchangeCh: make(chan p2p.Offer, 1),
 		readyCh:    make(chan struct{}, 1),
 		pathCh:     make(chan pathMessage, 8),
@@ -335,11 +346,20 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	if s.relayEndpoint == "" || s.relayToken == "" {
 		return nil, p2p.ErrNoRelay
 	}
-	query := url.Values{"token": {s.relayToken}}
+	var query url.Values
+	headers := http.Header{}
+	subprotocols := []string{s.wire.P2PRelaySubprotocol, s.wire.P2PLegacyRelaySubprotocol}
+	if s.version == p2p.VersionV2 {
+		headers.Set("Authorization", "Bearer "+s.relayToken)
+		subprotocols = []string{s.wire.P2PRelaySubprotocolV2}
+	} else {
+		query = url.Values{"token": {s.relayToken}}
+	}
 	target, _ := websocketTarget(s.base, s.relayEndpoint, query)
 	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
 		HTTPClient:   s.httpClient,
-		Subprotocols: []string{s.wire.P2PRelaySubprotocol, s.wire.P2PLegacyRelaySubprotocol},
+		HTTPHeader:   headers,
+		Subprotocols: subprotocols,
 	})
 	if err != nil {
 		if response != nil {
@@ -348,7 +368,27 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 		}
 		return nil, fmt.Errorf("peer: relay websocket: %w", err)
 	}
+	if !allowedRelaySubprotocol(conn.Subprotocol(), s.version, s.wire) {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("peer: relay selected subprotocol %q", conn.Subprotocol())
+	}
 	return newRelayConn(conn), nil
+}
+
+// allowedSignalSubprotocol rejects a silent v1 downgrade when v2 was requested.
+func allowedSignalSubprotocol(value string, version p2p.Version, wire protocol.Protocol) bool {
+	if version == p2p.VersionV2 {
+		return value == wire.P2PSubprotocolV2
+	}
+	return value == wire.P2PSubprotocol || value == wire.P2PLegacySubprotocol
+}
+
+// allowedRelaySubprotocol applies the same downgrade rule to the relay socket.
+func allowedRelaySubprotocol(value string, version p2p.Version, wire protocol.Protocol) bool {
+	if version == p2p.VersionV2 {
+		return value == wire.P2PRelaySubprotocolV2
+	}
+	return value == wire.P2PRelaySubprotocol || value == wire.P2PLegacyRelaySubprotocol
 }
 
 func websocketTarget(base *url.URL, path string, query url.Values) (string, bool) {

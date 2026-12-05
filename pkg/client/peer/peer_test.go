@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/peerroom"
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/client"
 	peerclient "github.com/ByteHammerLabs/selvage-tunnel/pkg/client/peer"
+	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
 )
 
 func newPeerServer(t *testing.T) (*httptest.Server, *client.Client) {
@@ -37,10 +41,16 @@ func pair(t *testing.T, transports []string) (*peerclient.Session, *peerclient.S
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}
+	return pairCode(t, apiClient, code, transports, false)
+}
+
+func pairCode(t *testing.T, apiClient *client.Client, code string, transports []string, legacy bool) (*peerclient.Session, *peerclient.Session) {
+	t.Helper()
 	config := peerclient.Config{
-		Client:       apiClient,
-		Transports:   transports,
-		DirectBudget: 10 * time.Second,
+		Client:        apiClient,
+		Transports:    transports,
+		DirectBudget:  10 * time.Second,
+		LegacyPairing: legacy,
 	}
 	type result struct {
 		session *peerclient.Session
@@ -149,5 +159,102 @@ func TestPeerInvalidCode(t *testing.T) {
 	_, err = peerclient.Join(context.Background(), peerclient.Config{}, "not-a-code")
 	if err == nil {
 		t.Fatal("missing client was accepted")
+	}
+}
+
+func TestPeerLegacyPairing(t *testing.T) {
+	_, apiClient := newPeerServer(t)
+	code, err := peerclient.NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	host, join := pairCode(t, apiClient, code, []string{}, true)
+	checkSAS(t, host, join)
+	exchange(t, host, join)
+}
+
+type recordedPeerRequest struct {
+	path          string
+	query         string
+	authorization string
+}
+
+type peerRequestRecorder struct {
+	next http.Handler
+	mu   sync.Mutex
+	seen []recordedPeerRequest
+}
+
+func (r *peerRequestRecorder) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	r.mu.Lock()
+	r.seen = append(r.seen, recordedPeerRequest{
+		path:          request.URL.Path,
+		query:         request.URL.RawQuery,
+		authorization: request.Header.Get("Authorization"),
+	})
+	r.mu.Unlock()
+	r.next.ServeHTTP(w, request)
+}
+
+func (r *peerRequestRecorder) requests() []recordedPeerRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedPeerRequest(nil), r.seen...)
+}
+
+func newRecordedPeerServer(t *testing.T) (*httptest.Server, *client.Client, *peerRequestRecorder) {
+	t.Helper()
+	manager := peerroom.NewManager(peerroom.Config{})
+	recorder := &peerRequestRecorder{next: &api.App{Peer: manager}}
+	server := httptest.NewServer(recorder)
+	t.Cleanup(func() {
+		manager.Close()
+		server.Close()
+	})
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse test server URL: %v", err)
+	}
+	return server, client.NewClient(client.ClientOptions{API: base}), recorder
+}
+
+func TestPeerV2DoesNotLeakCode(t *testing.T) {
+	_, apiClient, recorder := newRecordedPeerServer(t)
+	code, err := peerclient.NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	roomID, err := peerproto.RoomID(code)
+	if err != nil {
+		t.Fatalf("room id: %v", err)
+	}
+	host, join := pairCode(t, apiClient, code, []string{}, false)
+	checkSAS(t, host, join)
+	exchange(t, host, join)
+
+	requests := recorder.requests()
+	sawRoom, sawRelayAuth := false, false
+	for _, request := range requests {
+		if strings.Contains(request.path, code) || strings.Contains(request.query, code) {
+			t.Fatalf("request leaked the pairing code: %+v", request)
+		}
+		if strings.Contains(request.path, roomID) {
+			sawRoom = true
+		}
+		if strings.Contains(request.path, "/relay") {
+			if request.authorization == "" {
+				t.Fatalf("v2 relay request has no Authorization header: %+v", request)
+			}
+			if strings.Contains(request.query, "token=") {
+				t.Fatalf("v2 relay request leaked the token in the query: %+v", request)
+			}
+			sawRelayAuth = true
+		}
+	}
+	if !sawRoom {
+		t.Fatalf("no request contained the derived room ID %q: %+v", roomID, requests)
+	}
+	if !sawRelayAuth {
+		t.Fatalf("no v2 relay request was recorded: %+v", requests)
 	}
 }

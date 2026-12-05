@@ -46,6 +46,9 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	if len(cfg.Secret) == 0 {
 		return nil, ErrNoSecret
 	}
+	if cfg.Version == VersionV2 && cfg.RoomID == "" {
+		return nil, errors.New("p2p: v2 room ID is required")
+	}
 	cert, err := selfSigned()
 	if err != nil {
 		return nil, fmt.Errorf("p2p: local certificate: %w", err)
@@ -277,10 +280,32 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 		stream = s
 		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
 	}
-	if err := authenticate(ctx, stream, cfg.Secret, cfg.SASDomain, controlling); err != nil {
+	tlsState := qconn.ConnectionState().TLS
+	if cfg.Version == VersionV2 && tlsState.NegotiatedProtocol != cfg.ALPN {
 		_ = stream.Close()
 		_ = qconn.CloseWithError(0, "")
-		return nil, authFailure(err)
+		return nil, fmt.Errorf("p2p: direct negotiated ALPN %q, want %q", tlsState.NegotiatedProtocol, cfg.ALPN)
+	}
+	var authErr error
+	if cfg.Version == VersionV2 {
+		acceptor := cert.Leaf
+		if controlling {
+			acceptor = firstCertificate(tlsState.PeerCertificates)
+		}
+		exporter, err := tlsState.ExportKeyingMaterial(pairingExporterLabelV2, nil, 32)
+		if err != nil {
+			_ = stream.Close()
+			_ = qconn.CloseWithError(0, "")
+			return nil, fmt.Errorf("p2p: direct TLS exporter: %w", err)
+		}
+		authErr = authenticateV2(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+	} else {
+		authErr = authenticate(ctx, stream, cfg.Secret, cfg.SASDomain, controlling)
+	}
+	if authErr != nil {
+		_ = stream.Close()
+		_ = qconn.CloseWithError(0, "")
+		return nil, authFailure(authErr)
 	}
 	success = true
 	return &Session{stream: stream, direct: true, sas: sas, conn: qconn, agent: agent}, nil
@@ -315,9 +340,29 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 	} else {
 		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
 	}
-	if err := authenticate(ctx, conn, cfg.Secret, cfg.SASDomain, controlling); err != nil {
+	state := conn.ConnectionState()
+	if cfg.Version == VersionV2 && state.NegotiatedProtocol != cfg.ALPN {
 		_ = conn.Close()
-		return nil, nil, "", authFailure(err)
+		return nil, nil, "", fmt.Errorf("p2p: relay negotiated ALPN %q, want %q", state.NegotiatedProtocol, cfg.ALPN)
+	}
+	var authErr error
+	if cfg.Version == VersionV2 {
+		acceptor := cert.Leaf
+		if controlling {
+			acceptor = firstCertificate(state.PeerCertificates)
+		}
+		exporter, err := state.ExportKeyingMaterial(pairingExporterLabelV2, nil, 32)
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, "", fmt.Errorf("p2p: relay TLS exporter: %w", err)
+		}
+		authErr = authenticateV2(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+	} else {
+		authErr = authenticate(ctx, conn, cfg.Secret, cfg.SASDomain, controlling)
+	}
+	if authErr != nil {
+		_ = conn.Close()
+		return nil, nil, "", authFailure(authErr)
 	}
 	return conn, raw, sas, nil
 }
