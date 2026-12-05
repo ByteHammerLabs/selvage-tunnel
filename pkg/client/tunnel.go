@@ -505,6 +505,13 @@ type channelResult struct {
 	err   error
 }
 
+// outboundFrame is one frame queued for the WebSocket writer. Data and End share
+// this queue so End cannot overtake bytes already queued for the same connection.
+type outboundFrame struct {
+	kind    websocket.MessageType
+	payload []byte
+}
+
 // sessionLoop processes messages for one bridge session.
 func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, routes Routes) sessionEnd {
 	ctx, cancel := context.WithCancel(t.ctx)
@@ -512,7 +519,7 @@ func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, r
 	defer func() { _ = socket.CloseNow() }()
 
 	control := make(chan []byte, 1024)
-	data := make(chan []byte, outboundQueue)
+	data := make(chan outboundFrame, outboundQueue)
 	writerCtx, cancelWriter := context.WithCancel(ctx)
 	defer cancelWriter()
 	go func() {
@@ -534,8 +541,8 @@ func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, r
 						cancelWriter()
 						return
 					}
-				case message := <-data:
-					if err := socket.Write(writerCtx, websocket.MessageBinary, message); err != nil {
+				case frame := <-data:
+					if err := socket.Write(writerCtx, frame.kind, frame.payload); err != nil {
 						cancelWriter()
 						return
 					}
@@ -666,7 +673,7 @@ func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, r
 }
 
 // handleOpen handles a server open message.
-func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage, routes Routes, channels map[protocol.ConnID]*channel, control chan []byte, data chan []byte, results chan channelResult) {
+func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage, routes Routes, channels map[protocol.ConnID]*channel, control chan []byte, data chan outboundFrame, results chan channelResult) {
 	route, ok := protocol.RouteForSNI(message.SNI, t.identity.Hostname)
 	if !ok {
 		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: message.Conn, Code: protocol.CodeUnknownRoute})
@@ -712,7 +719,7 @@ func (t *Tunnel) stalled(channels map[protocol.ConnID]*channel, conn protocol.Co
 }
 
 // runChannel runs one channel: local TLS termination, target TCP connection, and PROXY preamble.
-func runChannel(ctx context.Context, results chan channelResult, conn protocol.ConnID, route, target string, preamble []byte, tlsConfig *tls.Config, inbound chan inboundItem, data chan []byte, control chan []byte) {
+func runChannel(ctx context.Context, results chan channelResult, conn protocol.ConnID, route, target string, preamble []byte, tlsConfig *tls.Config, inbound chan inboundItem, data chan outboundFrame, control chan []byte) {
 	result := func(err error) {
 		select {
 		case results <- channelResult{conn: conn, route: route, err: err}:
@@ -763,12 +770,17 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 		}
 	}
 	// TLS server -> raw bridge: frame the encrypted bytes written by the TLS server back to the relay.
+	sendDone := make(chan struct{})
 	go func() {
+		defer close(sendDone)
 		buffer := make([]byte, protocol.MaxPayloadSize)
 		for {
 			read, err := bridge.Read(buffer)
 			if read > 0 {
-				frame := protocol.EncodeDataFrame(conn, buffer[:read])
+				frame := outboundFrame{
+					kind:    websocket.MessageBinary,
+					payload: protocol.EncodeDataFrame(conn, buffer[:read]),
+				}
 				select {
 				case data <- frame:
 				case <-ctx.Done():
@@ -776,7 +788,9 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 				}
 			}
 			if err != nil {
-				sendControl(control, protocol.ClientMessage{Type: "end", Conn: conn})
+				// End is a half-close: it must queue behind this connection's data
+				// frames, so it uses the same ordered outbound queue as data.
+				queueEnd(ctx, data, conn)
 				return
 			}
 		}
@@ -812,6 +826,10 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 		result(err)
 		return
 	}
+	// The channel stays alive until the egress goroutine has queued every data
+	// frame and the trailing end. Reporting the result earlier lets sessionLoop
+	// cancel the context and drop the end before the writer sees it.
+	<-sendDone
 	result(nil)
 }
 
@@ -831,6 +849,20 @@ func deliver(ctx context.Context, queue chan inboundItem, item inboundItem) bool
 		return true
 	case <-timer.C:
 		return false
+	}
+}
+
+// queueEnd puts the end control message on the same ordered queue as data.
+// It must never use the bypass control queue: the server treats end as "no more
+// data for this connection" and would drop data frames that arrive after it.
+func queueEnd(ctx context.Context, data chan<- outboundFrame, conn protocol.ConnID) {
+	end, err := protocol.MarshalNoHTML(protocol.ClientMessage{Type: "end", Conn: conn})
+	if err != nil {
+		return
+	}
+	select {
+	case data <- outboundFrame{kind: websocket.MessageText, payload: end}:
+	case <-ctx.Done():
 	}
 }
 
