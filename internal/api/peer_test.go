@@ -43,7 +43,7 @@ func (f *fakePeerHandler) ValidRelay(version peerproto.Version, _ string, token 
 
 func peerTestServer(t *testing.T, handler PeerHandler) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(&App{Peer: handler})
+	server := httptest.NewServer(&App{Peer: handler, PeerAllowV1: true})
 	t.Cleanup(server.Close)
 	return server
 }
@@ -200,5 +200,21 @@ func TestPeerRelayV2RejectsQueryToken(t *testing.T) {
 	}
 	if handler.seenToken != "" {
 		t.Fatalf("v2 relay used the query token %q", handler.seenToken)
+	}
+}
+
+func TestPeerV1DisabledByDefault(t *testing.T) {
+	handler := &fakePeerHandler{}
+	server := httptest.NewServer(&App{Peer: handler})
+	t.Cleanup(server.Close)
+	code, _ := peerproto.NewCode()
+	target := server.URL + "/api/peer/" + code + "/connect"
+	headers := map[string]string{
+		"Upgrade":                "websocket",
+		"Connection":             "Upgrade",
+		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocol,
+	}
+	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("v1 status = %d, want %d", response.StatusCode, http.StatusUpgradeRequired)
 	}
 }

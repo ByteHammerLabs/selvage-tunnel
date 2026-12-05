@@ -209,3 +209,15 @@ func TestV2RelayPairsWithoutMITM(t *testing.T) {
 		t.Fatalf("payload = %q", buffer)
 	}
 }
+
+func TestPairingTranscriptBindsExporter(t *testing.T) {
+	cert, err := selfSigned()
+	if err != nil {
+		t.Fatalf("cert: %v", err)
+	}
+	first := pairingTranscriptV2("opentunnel.p2p.v2", "room", cert.Leaf, []byte("exporter-a"), []byte("dialer"), []byte("acceptor"))
+	second := pairingTranscriptV2("opentunnel.p2p.v2", "room", cert.Leaf, []byte("exporter-b"), []byte("dialer"), []byte("acceptor"))
+	if first == second {
+		t.Fatal("pairing transcript ignored the TLS exporter")
+	}
+}

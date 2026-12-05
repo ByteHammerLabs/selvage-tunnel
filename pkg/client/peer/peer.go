@@ -36,6 +36,10 @@ type Config struct {
 	// LegacyPairing forces the v1 pairing protocol. v1 is not blind against a
 	// malicious signaling/relay server; use it only for old peers.
 	LegacyPairing bool
+	// ExpectedSAS, when non-empty, requires the derived six-digit SAS to match.
+	// Both peers exchange it out of band, so a code-leaking control plane
+	// cannot silently impersonate a peer.
+	ExpectedSAS string
 	// net is a test/lab-only transport.Net hook; production CLI users cannot
 	// set it because it is unexported.
 	net transport.Net
@@ -84,7 +88,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		alpn = cfg.Client.Brand().Protocol.P2PALPN
 		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomain
 	}
-	signaler, err := dialSignaler(ctx, cfg.Client, roomID, creator, transports, version)
+	signaler, err := dialSignaler(ctx, cfg.Client, roomID, code, creator, transports, version)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +117,11 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	if err != nil {
 		signaler.Close()
 		return nil, err
+	}
+	if cfg.ExpectedSAS != "" && inner.SAS() != cfg.ExpectedSAS {
+		signaler.Close()
+		_ = inner.Close()
+		return nil, errors.New("peer: SAS mismatch")
 	}
 	failover, err := newFailover(inner.DirectStream(), inner.RelayStream(), failoverConfig{})
 	if err != nil {

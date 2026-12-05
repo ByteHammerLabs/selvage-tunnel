@@ -152,9 +152,14 @@ without it they skip explicitly.
 - The server stores CSRs for renewal, not tenant private keys.
 - Visitor identity comes from the bridge `open.peer` message or a trusted PROXY
   header; HTTP forwarding headers are not trusted.
-- P2P v2 (the default) keeps the relay's trust properties and falls back without
-  exposing plaintext to the relay. P2P v1 is legacy and only enabled explicitly
-  with `--legacy-pairing`; v1 is not blind against a malicious control plane.
+- P2P v2 (the default) encrypts offer/answer metadata with a code-derived AEAD,
+  binds the pairing HMAC to the TLS exporter, and falls back without exposing
+  plaintext to the relay. The server accepts only v2; P2P v1 is legacy for old
+  servers and is not blind against a malicious control plane.
+- P2P v2 hides ICE credentials/candidates from the server, but the server still
+  sees connection source IPs, timing, and frame sizes. Use `--relay-only`/TURN or
+  a proxy when IP privacy matters. `--sas <6 digits>` can require an out-of-band
+  SAS comparison.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 
@@ -163,8 +168,9 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 - v1 bridge subprotocol: `opentunnel`.
 - The default product profile is `selvage-tunnel`; an `opentunnel` compatibility
   profile preserves the v1 wire names where interoperability requires them.
-- P2P peer mode is additive and optional; v2 is the default, v1 is legacy.
-  Anonymous visitors always use the relay.
+- P2P peer mode is additive and optional; v2 is the default and the new server
+  only accepts v2. v1 is legacy for old servers. Anonymous visitors always use
+  the relay.
 
 ## License
 

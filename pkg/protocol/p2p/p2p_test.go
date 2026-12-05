@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -147,5 +148,56 @@ func TestMessageJSON(t *testing.T) {
 		if _, err := json.Marshal(message); err != nil {
 			t.Fatalf("marshal %T: %v", message, err)
 		}
+	}
+}
+
+func TestSignalSealHidesOffer(t *testing.T) {
+	code, err := NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	roomID, err := RoomID(code)
+	if err != nil {
+		t.Fatalf("room id: %v", err)
+	}
+	key := SignalKey(code, roomID)
+	plaintext := []byte(`{"transport":"ice-quic","ufrag":"ufrag-secret","pwd":"pwd-secret","candidates":["192.0.2.10:5000"]}`)
+	sealed, err := SealSignal(key, plaintext)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	for _, secret := range []string{"ufrag-secret", "pwd-secret", "192.0.2.10"} {
+		if bytes.Contains(sealed, []byte(secret)) {
+			t.Fatalf("sealed payload leaked %q", secret)
+		}
+	}
+	opened, err := OpenSignal(key, sealed)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if !bytes.Equal(opened, plaintext) {
+		t.Fatalf("opened payload = %q", opened)
+	}
+	wrong := SignalKey("00000000000000000000000000", roomID)
+	if _, err := OpenSignal(wrong, sealed); err == nil {
+		t.Fatal("a wrong signaling key decrypted the payload")
+	}
+}
+
+func TestRoomIDIsStableAndHidden(t *testing.T) {
+	code, err := NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	first, err := RoomID(code)
+	if err != nil {
+		t.Fatalf("room id: %v", err)
+	}
+	second, err := RoomID(code)
+	if err != nil {
+		t.Fatalf("room id: %v", err)
+	}
+	if first != second || first == code || !ValidCode(first) {
+		t.Fatalf("room id = %q / %q (code %q)", first, second, code)
 	}
 }

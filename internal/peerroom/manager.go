@@ -34,6 +34,11 @@ type Config struct {
 	MaxSignal   int
 	MaxRelay    int
 	Queue       int
+	// UsedTTL bounds how long a closed room key is remembered. A reused key
+	// is rejected for this window (one-time room IDs, magic-wormhole style).
+	UsedTTL time.Duration
+	// MaxUsed bounds the tombstone map. The oldest key is evicted first.
+	MaxUsed int
 }
 
 func DefaultConfig() Config {
@@ -45,6 +50,8 @@ func DefaultConfig() Config {
 		MaxSignal:   peerproto.MaxSignalMessage,
 		MaxRelay:    peerproto.MaxRelayFrame,
 		Queue:       peerproto.MaxSignalingQueue,
+		UsedTTL:     2 * time.Hour,
+		MaxUsed:     4096,
 	}
 }
 
@@ -70,6 +77,12 @@ func (c Config) withDefaults() Config {
 	if c.Queue <= 0 {
 		c.Queue = peerproto.MaxSignalingQueue
 	}
+	if c.UsedTTL <= 0 {
+		c.UsedTTL = 2 * time.Hour
+	}
+	if c.MaxUsed <= 0 {
+		c.MaxUsed = 4096
+	}
 	return c
 }
 
@@ -90,12 +103,17 @@ type Manager struct {
 	cfg    Config
 	mu     sync.Mutex
 	rooms  map[string]*room
+	used   map[string]time.Time
 	closed bool
 }
 
 // NewManager creates a manager with the given bounds.
 func NewManager(cfg Config) *Manager {
-	return &Manager{cfg: cfg.withDefaults(), rooms: make(map[string]*room)}
+	return &Manager{
+		cfg:   cfg.withDefaults(),
+		rooms: make(map[string]*room),
+		used:  make(map[string]time.Time),
+	}
 }
 
 // Connect runs one signaling WebSocket from the first join through close.
@@ -106,6 +124,10 @@ func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code s
 	}
 	if !peerproto.ValidCode(code) {
 		reject(conn, peerproto.CodeInvalidCode, "invalid room code", 1008)
+		return
+	}
+	if m.roomUsed(roomKey(version, code)) {
+		reject(conn, peerproto.CodeRoomExpired, "room already used", 1008)
 		return
 	}
 	reader := websocket.NewReader(conn, m.cfg.MaxSignal)
@@ -266,8 +288,47 @@ func (m *Manager) remove(room *room) {
 	m.mu.Lock()
 	if m.rooms[room.key] == room {
 		delete(m.rooms, room.key)
+		m.rememberUsed(room.key)
 	}
 	m.mu.Unlock()
+}
+
+// roomUsed reports whether key was closed within UsedTTL. Expired entries are
+// removed opportunistically.
+func (m *Manager) roomUsed(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	expiry, ok := m.used[key]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(expiry) {
+		delete(m.used, key)
+		return false
+	}
+	return true
+}
+
+// rememberUsed records a closed room key; the caller holds m.mu.
+func (m *Manager) rememberUsed(key string) {
+	now := time.Now()
+	for used, expiry := range m.used {
+		if !now.Before(expiry) {
+			delete(m.used, used)
+		}
+	}
+	m.used[key] = now.Add(m.cfg.UsedTTL)
+	for len(m.used) > m.cfg.MaxUsed {
+		oldestKey := ""
+		var oldest time.Time
+		for used, expiry := range m.used {
+			if oldestKey == "" || expiry.Before(oldest) {
+				oldestKey = used
+				oldest = expiry
+			}
+		}
+		delete(m.used, oldestKey)
+	}
 }
 
 func roomKey(version peerproto.Version, code string) string {
