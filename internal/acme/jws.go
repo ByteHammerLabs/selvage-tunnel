@@ -70,6 +70,12 @@ type privateJWK struct {
 // accountKey reads an account private key from a P-256 private JWK.
 // `kty` must be `EC` and `crv` must be `P-256`; `x`, `y`, and `d` must each decode
 // from base64url to 32 bytes. Anything else returns the same error.
+// ValidateAccountKey reports whether text is a usable P-256 private JWK.
+func ValidateAccountKey(text *string) error {
+	_, err := accountKey(text)
+	return err
+}
+
 func accountKey(text *string) (*key, error) {
 	invalid := errors.New("ACME_ACCOUNT_KEY_JWK is not a P-256 private JWK")
 	if text == nil {

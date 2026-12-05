@@ -495,6 +495,8 @@ type App struct {
 	Peer PeerHandler
 	// Brand selects product-visible names (for example the OpenAPI title).
 	Brand protocol.Brand
+	// Ready is the readiness probe used by /readyz. nil makes the endpoint 503.
+	Ready func(context.Context) error
 }
 
 func (a *App) brand() protocol.Brand {
@@ -509,6 +511,17 @@ func (a *App) brand() protocol.Brand {
 func (a *App) Handle(w http.ResponseWriter, r *http.Request) *Response {
 	path := requestPath(r)
 	if path == "/health" {
+		return JSONResponse(http.StatusOK, map[string]bool{"ok": true})
+	}
+	if path == "/readyz" {
+		if a.Ready == nil {
+			return JSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "readiness is not configured"})
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := a.Ready(ctx); err != nil {
+			return JSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "not ready"})
+		}
 		return JSONResponse(http.StatusOK, map[string]bool{"ok": true})
 	}
 	if code, ok := peerConnectPath(path); ok && r.Method == http.MethodGet {

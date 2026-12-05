@@ -28,4 +28,6 @@ USER selvage-tunnel
 WORKDIR /var/lib/selvage-tunnel
 ENV WEBSITE_DIR=/app/website
 EXPOSE 8080 8443 9090
+HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=6 \
+  CMD wget -q -O- http://127.0.0.1:8080/readyz || exit 1
 ENTRYPOINT ["/usr/local/bin/selvage-tunnel-server"]
