@@ -525,6 +525,24 @@ func TestRejectsBadAttaches(t *testing.T) {
 	if _, code := h.attach(bridge, []string{"@"}); code != "cert_not_ready" {
 		t.Fatalf("attach code = %q, want cert_not_ready", code)
 	}
+	stored.Certificate = &protocol.CertificateInfo{
+		ID: "cert_1",
+		State: protocol.CertificateState{
+			Type:        protocol.CertificateReady,
+			Certificate: "CERT",
+			Chain:       "CHAIN",
+			Expiry:      clock.ISO(t0 - 1),
+		},
+	}
+	if err := h.service.Store.PutTunnel(h.ctx, &stored, t0); err != nil {
+		t.Fatalf("putting an expired tunnel: %v", err)
+	}
+	if err := h.service.Invalidate(h.ctx, tunnelID); err != nil {
+		t.Fatalf("invalidating an expired tunnel: %v", err)
+	}
+	if _, code := h.attach(bridge, []string{"@"}); code != "cert_not_ready" {
+		t.Fatalf("expired attach code = %q, want cert_not_ready", code)
+	}
 }
 
 // TestDeletingClosesBridges verifies deleting a tunnel closes its bridges.
