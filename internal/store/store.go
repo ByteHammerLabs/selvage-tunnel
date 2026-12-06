@@ -317,6 +317,9 @@ func ConnectOptions(raw string) (Options, error) {
 		mode = mapped
 	}
 	socket := query.Get("host")
+	if socket != "" && !strings.HasPrefix(socket, "/") && !strings.HasPrefix(socket, "@") {
+		return Options{}, errors.New("DATABASE_URL host= must be an absolute Unix socket path")
+	}
 	host := parsed.Hostname()
 	local := socket != "" || strings.EqualFold(host, "localhost") || isLoopback(host)
 	if !local {

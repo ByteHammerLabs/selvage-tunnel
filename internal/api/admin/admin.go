@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/api"
@@ -75,12 +77,41 @@ func (t TokenAdmin) handleImport(ctx context.Context, app *api.App, query string
 	return api.JSONResponse(http.StatusOK, summary)
 }
 
-// handleExport streams the whole export body in chunks.
+// handleExport writes the complete export to a temporary file before responding,
+// so a mid-stream database failure returns 500 instead of a truncated 200.
 func (t TokenAdmin) handleExport(ctx context.Context, app *api.App) *api.Response {
-	chunks := migration.Export(ctx, app.Service.Store, app.Service.Clock, migration.ExportPage)
+	file, err := os.CreateTemp("", "selvage-tunnel-export-*")
+	if err != nil {
+		return errorResponse(http.StatusInternalServerError, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			name := file.Name()
+			_ = file.Close()
+			_ = os.Remove(name)
+		}
+	}()
+	for chunk := range migration.Export(ctx, app.Service.Store, app.Service.Clock, migration.ExportPage) {
+		if chunk.Err != nil {
+			return errorResponse(http.StatusInternalServerError, chunk.Err)
+		}
+		if _, err := file.Write(chunk.Bytes); err != nil {
+			return errorResponse(http.StatusInternalServerError, err)
+		}
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return errorResponse(http.StatusInternalServerError, err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return errorResponse(http.StatusInternalServerError, err)
+	}
 	response := api.NewResponse(http.StatusOK)
 	response.Header.Set("Content-Type", "application/json")
-	response.Stream = &chunkStream{chunks: chunks}
+	response.Header.Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	response.Stream = &fileStream{file: file}
+	cleanup = false
 	return response
 }
 
@@ -154,21 +185,28 @@ func forceRequested(query string) bool {
 	return false
 }
 
-// chunkStream adapts the export channel to api.StreamBody. A closed channel becomes
-// io.EOF, and an export failure becomes that error.
-type chunkStream struct {
-	chunks <-chan migration.Chunk
+// fileStream streams a completed export file.
+type fileStream struct {
+	file *os.File
 }
 
-// Next returns the next chunk. On export failure it returns the error and the caller
-// closes the connection.
-func (s *chunkStream) Next() ([]byte, error) {
-	chunk, ok := <-s.chunks
-	if !ok {
+// Next returns the next chunk, or io.EOF at the end of the file.
+func (s *fileStream) Next() ([]byte, error) {
+	buffer := make([]byte, 32*1024)
+	read, err := s.file.Read(buffer)
+	if read > 0 {
+		return buffer[:read], nil
+	}
+	if err == io.EOF {
 		return nil, io.EOF
 	}
-	if chunk.Err != nil {
-		return nil, chunk.Err
-	}
-	return chunk.Bytes, nil
+	return nil, err
+}
+
+// Close removes the temporary export file.
+func (s *fileStream) Close() error {
+	name := s.file.Name()
+	err := s.file.Close()
+	_ = os.Remove(name)
+	return err
 }

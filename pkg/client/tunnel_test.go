@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"net/http"
@@ -139,5 +140,20 @@ func TestRoutePreambleRejectsUnknownProxyProtocol(t *testing.T) {
 	header, ok := routePreamble(protocol.NewRoute("host:443").WithProxyProtocol(&good), "203.0.113.9:5000", "api.example")
 	if !ok || len(header) == 0 {
 		t.Fatalf("routePreamble(v1) = %q, %v", header, ok)
+	}
+}
+
+func TestLocalTLSConfigUsesOpenALPN(t *testing.T) {
+	base := &tls.Config{MinVersion: tls.VersionTLS12}
+	config := localTLSConfig(base, "h2")
+	if len(config.NextProtos) != 1 || config.NextProtos[0] != "h2" {
+		t.Fatalf("NextProtos = %q, want [h2]", config.NextProtos)
+	}
+	if base.NextProtos != nil {
+		t.Fatalf("shared acceptor was mutated: %q", base.NextProtos)
+	}
+	empty := localTLSConfig(base, "")
+	if empty.NextProtos != nil {
+		t.Fatalf("empty ALPN NextProtos = %q", empty.NextProtos)
 	}
 }

@@ -218,6 +218,16 @@ func (r *room) close(code uint16, reason string) {
 	r.closeWithError("", "", code, reason)
 }
 
+// safeCloseCode maps reserved or zero close codes to a code that may be sent.
+func safeCloseCode(code uint16) uint16 {
+	switch code {
+	case 0, 1005, 1006, 1015:
+		return 1001
+	default:
+		return code
+	}
+}
+
 func (r *room) closeWithError(errorCode, message string, closeCode uint16, reason string) {
 	r.mu.Lock()
 	if r.closed {
@@ -240,7 +250,7 @@ func (r *room) closeWithError(errorCode, message string, closeCode uint16, reaso
 	}
 	r.manager.remove(r)
 
-	messageOut := outbound{kind: outClose, code: closeCode, reason: reason}
+	messageOut := outbound{kind: outClose, code: safeCloseCode(closeCode), reason: reason}
 	if errorCode != "" {
 		body, err := json.Marshal(peerproto.PeerError{
 			Type:    peerproto.TypePeerError,
@@ -248,7 +258,7 @@ func (r *room) closeWithError(errorCode, message string, closeCode uint16, reaso
 			Message: message,
 		})
 		if err == nil {
-			messageOut = outbound{kind: outError, text: string(body), code: closeCode, reason: errorCode}
+			messageOut = outbound{kind: outError, text: string(body), code: safeCloseCode(closeCode), reason: errorCode}
 		}
 	}
 	for _, peer := range []*peer{creator, joiner} {

@@ -716,7 +716,7 @@ func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage
 	channels[message.Conn] = item
 	t.setStatus(func(status *Status) { status.Connections = len(channels) })
 	t.emit(Event{Kind: EventConnectionOpened, Conn: message.Conn, Route: route, Peer: message.Peer})
-	go runChannel(channelCtx, results, message.Conn, route, target.Target, preamble, t.currentAcceptor(), inbound, data, control)
+	go runChannel(channelCtx, results, message.Conn, route, target.Target, preamble, message.ALPN, t.currentAcceptor(), inbound, data, control)
 }
 
 // stalled resets a channel whose peer stopped reading.
@@ -734,7 +734,21 @@ func (t *Tunnel) stalled(channels map[protocol.ConnID]*channel, conn protocol.Co
 }
 
 // runChannel runs one channel: local TLS termination, target TCP connection, and PROXY preamble.
-func runChannel(ctx context.Context, results chan channelResult, conn protocol.ConnID, route, target string, preamble []byte, tlsConfig *tls.Config, inbound chan inboundItem, data chan outboundFrame, control chan []byte) {
+// localTLSConfig clones the shared acceptor and applies the visitor's ALPN.
+func localTLSConfig(base *tls.Config, alpn string) *tls.Config {
+	if base == nil {
+		base = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	config := base.Clone()
+	if alpn == "" {
+		config.NextProtos = nil
+	} else {
+		config.NextProtos = []string{alpn}
+	}
+	return config
+}
+
+func runChannel(ctx context.Context, results chan channelResult, conn protocol.ConnID, route, target string, preamble []byte, alpn string, tlsConfig *tls.Config, inbound chan inboundItem, data chan outboundFrame, control chan []byte) {
 	result := func(err error) {
 		select {
 		case results <- channelResult{conn: conn, route: route, err: err}:
@@ -763,7 +777,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 			}
 		}
 	}()
-	tlsConn := tls.Server(server, tlsConfig)
+	tlsConn := tls.Server(server, localTLSConfig(tlsConfig, alpn))
 	// TLS server -> raw bridge: frame the encrypted bytes written by the TLS server back to the relay.
 	// This must run before HandshakeContext: the server writes ServerHello
 	// through this pipe, and an unread pipe would deadlock the handshake.

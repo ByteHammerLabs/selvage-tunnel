@@ -234,6 +234,9 @@ func writeResponse(w http.ResponseWriter, response *Response) {
 // never form a complete file.
 func writeResponseBody(w http.ResponseWriter, response *Response) {
 	if response.Stream != nil {
+		if closer, ok := response.Stream.(interface{ Close() error }); ok {
+			defer func() { _ = closer.Close() }()
+		}
 		flusher, _ := w.(http.Flusher)
 		for {
 			chunk, err := response.Stream.Next()
