@@ -163,14 +163,18 @@ without it they skip explicitly.
   fixed 32 KiB cell, and adds idle cover traffic; both peers must opt in. It
   hides record-level frame sizes, but not total volume, timing, or source IPs.
   Without private mode the server still sees connection source IPs, timing, and
-  frame sizes.
+  frame sizes. `--relay-url` (repeatable; `SELVAGE_P2P_RELAY_URLS`) adds an
+  ordered pool of relay base URLs; the server-provided relay is tried first and
+  a failed candidate falls back to the next. Plaintext `ws://` pool entries are
+  accepted only for loopback.
   P2P room logs do not contain nameplates, tokens, source IPs, or ICE metadata.
   `--sas <6 digits>` can require an out-of-band SAS comparison;
   `--expect-identity <fingerprint>` can require a pinned Ed25519 identity;
   `--code-file <path>` keeps the room code out of argv/stderr.
-- Blind Peer P0 is complete, and P1 now includes optional private mode: v3
-  one-time pairing, Ed25519 identity/TOFU/QR/SAS, metadata log redaction,
-  relay-only privacy, fixed-cell private relay, P2P v1 removal, direct QUIC
+- Blind Peer P0 is complete, and P1 now includes optional private mode and a
+  relay endpoint pool: v3 one-time pairing, Ed25519 identity/TOFU/QR/SAS,
+  metadata log redaction, relay-only privacy, fixed-cell private relay,
+  connection-time relay fallback, P2P v1 removal, direct QUIC
   identity/ALPN regression coverage, and `--code-file` are implemented. Direct
   QUIC also locks Go 1.26's hybrid post-quantum key exchange
   (`X25519MLKEM768`/`SecP256r1MLKEM768`; key exchange only). Use

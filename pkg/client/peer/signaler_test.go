@@ -66,7 +66,7 @@ func TestSignalerReads64KiBMessage(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	signaler, err := dialSignaler(ctx, apiClient, "room", "code", true, []string{"ice-quic"}, p2p.VersionV2, false)
+	signaler, err := dialSignaler(ctx, apiClient, "room", "code", true, []string{"ice-quic"}, p2p.VersionV2, false, nil)
 	if err != nil {
 		t.Fatalf("dialSignaler: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestSignalerPrivateModeNegotiation(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			signaler, err := dialSignaler(ctx, apiClient, "room", "code", true, nil, p2p.VersionV2, true)
+			signaler, err := dialSignaler(ctx, apiClient, "room", "code", true, nil, p2p.VersionV2, true, nil)
 			if testCase.wantError {
 				if err == nil {
 					signaler.Close()
@@ -149,5 +149,159 @@ func TestSignalerPrivateModeNegotiation(t *testing.T) {
 				t.Fatal("signaler did not record private mode")
 			}
 		})
+	}
+}
+
+func TestRelayPoolTarget(t *testing.T) {
+	base, err := url.Parse("https://api.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{name: "relative prefix", value: "/mirror", want: "wss://api.example.com/mirror/api/peer/x/relay"},
+		{name: "absolute prefix", value: "https://relay.example.com/edge", want: "wss://relay.example.com/edge/api/peer/x/relay"},
+		{name: "wss origin", value: "wss://relay.example.com", want: "wss://relay.example.com/api/peer/x/relay"},
+		{name: "loopback ws", value: "ws://127.0.0.1:8080", want: "ws://127.0.0.1:8080/api/peer/x/relay"},
+		{name: "loopback http", value: "http://localhost:8080", want: "ws://localhost:8080/api/peer/x/relay"},
+		{name: "remote ws", value: "ws://relay.example.com", wantErr: true},
+		{name: "remote http", value: "http://relay.example.com", wantErr: true},
+		{name: "bad scheme", value: "ftp://relay.example.com", wantErr: true},
+		{name: "no host", value: "wss://", wantErr: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := relayPoolTarget(base, testCase.value, "/api/peer/x/relay")
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatalf("target = %q, want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("relayPoolTarget: %v", err)
+			}
+			if got != testCase.want {
+				t.Fatalf("target = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestRelayPoolTargetsDeduplicates(t *testing.T) {
+	base, err := url.Parse("https://api.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, configErrs := relayPoolTargets(base, "/api/peer/x/relay", []string{
+		"https://api.example.com",
+		"https://api.example.com/",
+		"",
+		"https://relay.example.com",
+	})
+	if len(configErrs) != 0 {
+		t.Fatalf("relayPoolTargets config errors: %v", configErrs)
+	}
+	want := []string{
+		"wss://api.example.com/api/peer/x/relay",
+		"wss://relay.example.com/api/peer/x/relay",
+	}
+	if len(targets) != len(want) || targets[0] != want[0] || targets[1] != want[1] {
+		t.Fatalf("targets = %q, want %q", targets, want)
+	}
+}
+
+func TestRelayPoolFallsBack(t *testing.T) {
+	brand := protocol.DefaultBrand()
+	seen := make(chan string, 1)
+	relayServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer secret-token" {
+			http.Error(writer, "bad token", http.StatusUnauthorized)
+			return
+		}
+		conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{
+			Subprotocols: []string{brand.Protocol.P2PRelaySubprotocolV2},
+		})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		seen <- conn.Subprotocol()
+		ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(relayServer.Close)
+	control := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(control.Close)
+	base, err := url.Parse(control.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaler := &signaler{
+		base:          base,
+		httpClient:    control.Client(),
+		wire:          brand.Protocol,
+		version:       p2p.VersionV2,
+		relayEndpoint: "/api/peer/room/relay",
+		relayToken:    "secret-token",
+		relayURLs:     []string{"ftp://relay.example.com", relayServer.URL},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := signaler.dialRelay(ctx)
+	if err != nil {
+		t.Fatalf("dialRelay: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	select {
+	case got := <-seen:
+		if got != brand.Protocol.P2PRelaySubprotocolV2 {
+			t.Fatalf("subprotocol = %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("relay did not receive the connection")
+	}
+}
+
+func TestRelayPoolAllFailWithoutToken(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Error(writer, "no relay", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(bad.Close)
+	control := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(control.Close)
+	base, err := url.Parse(control.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaler := &signaler{
+		base:          base,
+		httpClient:    control.Client(),
+		wire:          protocol.DefaultBrand().Protocol,
+		version:       p2p.VersionV2,
+		relayEndpoint: "/api/peer/room/relay",
+		relayToken:    "secret-token",
+		relayURLs:     []string{bad.URL},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = signaler.dialRelay(ctx)
+	if err == nil {
+		t.Fatal("all relay candidates failed but dialRelay succeeded")
+	}
+	if strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("error leaked the token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "relay candidate 2") {
+		t.Fatalf("error = %v, want the fallback candidate", err)
 	}
 }

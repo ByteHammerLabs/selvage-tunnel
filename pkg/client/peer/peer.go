@@ -36,6 +36,9 @@ type Config struct {
 	PortMax uint16
 	// PrivateMode forces the relay and pads every relay cell to a fixed size.
 	PrivateMode bool
+	// RelayURLs is an ordered pool of relay base URLs. The server-provided
+	// endpoint is always tried first; each base is combined with its path.
+	RelayURLs []string
 	// V2Pairing uses the v2 pairing protocol with a 26-character code. It is
 	// a transition mode for servers that do not support v3 yet.
 	V2Pairing bool
@@ -109,7 +112,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		alpn = cfg.Client.Brand().Protocol.P2PALPNV3
 		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomainV3
 	}
-	signaler, err := dialSignaler(ctx, cfg.Client, roomID, secret, creator, transports, version, cfg.PrivateMode)
+	signaler, err := dialSignaler(ctx, cfg.Client, roomID, secret, creator, transports, version, cfg.PrivateMode, cfg.RelayURLs)
 	if err != nil {
 		return nil, err
 	}
