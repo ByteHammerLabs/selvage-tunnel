@@ -198,6 +198,9 @@ func (c *Client) Ensure(ctx context.Context, profile string) (*Identity, error) 
 			renewed.Certificate = certificate.State.Certificate
 			renewed.Chain = certificate.State.Chain
 			renewed.CertificateExpiry = certificate.State.Expiry
+			if _, _, err := validateIdentityCertificate(&renewed); err != nil {
+				return nil, err
+			}
 			if err := c.storage.Save(profile, &renewed); err != nil {
 				return nil, err
 			}
@@ -305,6 +308,9 @@ func (c *Client) complete(ctx context.Context, profile string, pending *PendingI
 		Certificate:       certificate,
 		Chain:             chain,
 		CertificateExpiry: expiry,
+	}
+	if _, _, err := validateIdentityCertificate(identity); err != nil {
+		return nil, err
 	}
 	progress(StageSavingIdentity)
 	if err := c.storage.Save(profile, identity); err != nil {

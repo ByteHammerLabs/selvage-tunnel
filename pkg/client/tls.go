@@ -116,10 +116,9 @@ func NewTrust(roots *x509.CertPool) *Trust {
 
 // acceptorConfig returns a TLS config that terminates local TLS with the identity's certificate chain and private key.
 func acceptorConfig(identity *Identity) (*tls.Config, error) {
-	chain := identity.Certificate + "\n" + identity.Chain
-	pair, err := tls.X509KeyPair([]byte(chain), []byte(identity.PrivateKey))
+	pair, _, err := validateIdentityCertificate(identity)
 	if err != nil {
-		return nil, &CryptoError{Message: err.Error()}
+		return nil, err
 	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{pair},
