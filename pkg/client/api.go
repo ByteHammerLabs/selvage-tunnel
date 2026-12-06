@@ -87,7 +87,7 @@ func (a *API) request(method, path, token string, body io.Reader) (*http.Request
 		return nil, &NoAPIError{Message: a.brand.Render(a.brand.NoAPIError, Version)}
 	}
 	target := *a.base
-	target.Path = path
+	setAPIPath(&target, path)
 	target.RawQuery = ""
 	target.Fragment = ""
 	request, err := http.NewRequest(method, target.String(), body)
@@ -341,7 +341,7 @@ func (a *API) ConnectURL(id string) *url.URL {
 		return &url.URL{}
 	}
 	target := *a.base
-	target.Path = tunnelPath(id, "/connect")
+	setAPIPath(&target, tunnelPath(id, "/connect"))
 	target.RawQuery = ""
 	target.Fragment = ""
 	if target.Scheme == "https" {
@@ -352,7 +352,27 @@ func (a *API) ConnectURL(id string) *url.URL {
 	return &target
 }
 
-// tunnelPath builds the API path for a tunnel.
+// tunnelPath builds the API path for a tunnel and encodes id as one segment.
 func tunnelPath(id, suffix string) string {
-	return "/api/tunnel/" + id + suffix
+	return "/api/tunnel/" + url.PathEscape(id) + suffix
+}
+
+// setAPIPath keeps the API base path and applies escapedPath as a suffix. Path
+// and RawPath are set together so an escaped id is not double-escaped.
+func setAPIPath(target *url.URL, escapedPath string) {
+	basePath := target.Path
+	baseRaw := target.EscapedPath()
+	decoded, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		decoded = escapedPath
+	}
+	target.Path = joinAPIPath(basePath, decoded)
+	target.RawPath = joinAPIPath(baseRaw, escapedPath)
+}
+
+func joinAPIPath(prefix, path string) string {
+	if prefix == "" || prefix == "/" {
+		return path
+	}
+	return strings.TrimRight(prefix, "/") + "/" + strings.TrimLeft(path, "/")
 }

@@ -74,6 +74,30 @@ func waitUntilRunning(profile string) error {
 	return fmt.Errorf("background service did not start; see %s", controlPaths(profile).Log)
 }
 
+// waitUntilConnected waits for the daemon to finish attaching, not just for the
+// control socket to exist.
+func waitUntilConnected(profile string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var last *DaemonStatus
+	for {
+		last = daemonStatus(profile)
+		if last != nil && last.Phase == PhaseRunning && last.Tunnel != nil && last.Tunnel.State == string(client.StateConnected) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if last == nil {
+				return fmt.Errorf("background service did not start; see %s", controlPaths(profile).Log)
+			}
+			state := "unknown"
+			if last.Tunnel != nil {
+				state = last.Tunnel.State
+			}
+			return fmt.Errorf("background service did not attach (phase %s, state %s, last error %q)", last.Phase, state, last.LastError)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // upService installs and starts the service, or starts it in the background when the platform has no service manager.
 func upService(profile string, arguments []string, brand protocol.Brand) error {
 	if _, err := runtimeDir(); err != nil {

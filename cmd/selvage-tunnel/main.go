@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/client"
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
@@ -114,6 +115,9 @@ func upCommand(apiClient *client.Client, profile string, serviceArgs []string, s
 		}
 	}
 	if err := upService(profile, serviceArgs, brand); err != nil {
+		return "", err
+	}
+	if err := waitUntilConnected(profile, 30*time.Second); err != nil {
 		return "", err
 	}
 	_, _ = fmt.Fprintf(stdout, "Connected https://%s\n", identity.Hostname)
