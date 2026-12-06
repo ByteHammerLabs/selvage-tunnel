@@ -37,6 +37,7 @@ func TestValidateMessagesMatchUpstream(t *testing.T) {
 	}{
 		{"route name", Route{Target: "host:443"}, "invalid route name 'A'"},
 		{"target", Route{Target: "not-a-target"}, "invalid target 'not-a-target' for route 'api': use host:port"},
+		{"proxy protocol", Route{Target: "host:443", ProxyProtocol: &[]ProxyProtocol{"v3"}[0]}, "invalid proxy protocol 'v3' for route 'api': use v1 or v2"},
 	} {
 		err := testCase.route.Validate(map[bool]string{true: "A", false: "api"}[testCase.name == "route name"])
 		if err == nil || err.Error() != testCase.expect {

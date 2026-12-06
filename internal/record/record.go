@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"time"
 
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
@@ -131,10 +133,22 @@ func (t *StoredTunnel) ReadyExpiry() (string, bool) {
 	return t.Certificate.State.Expiry, true
 }
 
-// CertificateReady reports whether the current certificate is ready.
+// CertificateReady reports whether the current certificate is issued and unexpired.
 func (t *StoredTunnel) CertificateReady() bool {
-	_, ready := t.ReadyExpiry()
-	return ready
+	return t.CertificateReadyAt(uint64(time.Now().UnixMilli()))
+}
+
+// CertificateReadyAt is CertificateReady with an injectable clock for tests.
+func (t *StoredTunnel) CertificateReadyAt(now uint64) bool {
+	expiryText, ready := t.ReadyExpiry()
+	if !ready {
+		return false
+	}
+	expiry, ok := clock.ParseISO(expiryText)
+	if !ok {
+		return false
+	}
+	return expiry > now
 }
 
 // Identifiers returns the names covered by the certificate, falling back to hostname when absent.

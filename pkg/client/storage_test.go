@@ -193,3 +193,28 @@ func TestLoadRejectsSymlinkIdentityFile(t *testing.T) {
 		t.Fatalf("symlink target mode = %v, %v; want unchanged 644", info, statErr)
 	}
 }
+
+func TestStorageRejectsEmptyIdentityFile(t *testing.T) {
+	storage := NewStorage(t.TempDir())
+	pending := &PendingIdentity{ID: "demo", Hostname: "demo.selvage-tunnel.example", Token: "token", PrivateKey: "KEY", CSR: "CSR"}
+	if err := storage.SavePending("default", pending); err != nil {
+		t.Fatalf("SavePending: %v", err)
+	}
+	dir := filepath.Join(storage.Root(), "default")
+	if err := os.WriteFile(filepath.Join(dir, "pending.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.LoadPending("default"); err == nil {
+		t.Fatal("LoadPending accepted an empty pending identity")
+	}
+	identity := &Identity{ID: "demo", Hostname: "demo.selvage-tunnel.example", Token: "token", PrivateKey: "KEY", Certificate: "CERT", Chain: "CHAIN"}
+	if err := storage.Save("default", identity); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tunnel.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.Load("default"); err == nil {
+		t.Fatal("Load accepted an empty tunnel identity")
+	}
+}

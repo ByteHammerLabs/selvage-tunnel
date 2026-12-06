@@ -64,6 +64,11 @@ func (r Route) Validate(name string) error {
 	if _, _, ok := ParseTarget(r.Target); !ok {
 		return fmt.Errorf("invalid target '%s' for route '%s': use host:port", r.Target, name)
 	}
+	if r.ProxyProtocol != nil {
+		if _, ok := ParseProxyProtocol(r.ProxyProtocol.String()); !ok {
+			return fmt.Errorf("invalid proxy protocol '%s' for route '%s': use v1 or v2", r.ProxyProtocol.String(), name)
+		}
+	}
 	return nil
 }
 

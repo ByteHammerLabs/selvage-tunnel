@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
@@ -116,23 +117,24 @@ func TestIdentifiersFallbackAndEmpty(t *testing.T) {
 
 func TestReadyExpiryVariants(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		state  protocol.CertificateState
-		ready  bool
-		expiry string
+		name      string
+		state     protocol.CertificateState
+		ready     bool
+		expiry    string
+		certReady bool
 	}{
-		{"challenge", protocol.CertificateState{Type: protocol.CertificateChallenge, Token: "T", Key: "K"}, false, ""},
-		{"issuing", protocol.CertificateState{Type: protocol.CertificateIssuing}, false, ""},
-		{"ready", protocol.CertificateState{Type: protocol.CertificateReady, Certificate: "C", Chain: "CH", Expiry: "E"}, true, "E"},
-		{"failed", protocol.CertificateState{Type: protocol.CertificateFailed, Reason: "R"}, false, ""},
+		{"challenge", protocol.CertificateState{Type: protocol.CertificateChallenge, Token: "T", Key: "K"}, false, "", false},
+		{"issuing", protocol.CertificateState{Type: protocol.CertificateIssuing}, false, "", false},
+		{"ready", protocol.CertificateState{Type: protocol.CertificateReady, Certificate: "C", Chain: "CH", Expiry: "E"}, true, "E", false},
+		{"failed", protocol.CertificateState{Type: protocol.CertificateFailed, Reason: "R"}, false, "", false},
 	} {
 		stored := StoredTunnel{Certificate: &protocol.CertificateInfo{ID: "cert_1", State: test.state}}
 		expiry, ready := stored.ReadyExpiry()
 		if ready != test.ready || expiry != test.expiry {
 			t.Errorf("%s: ReadyExpiry = %q, %v; want %q, %v", test.name, expiry, ready, test.expiry, test.ready)
 		}
-		if stored.CertificateReady() != test.ready {
-			t.Errorf("%s: CertificateReady = %v; want %v", test.name, stored.CertificateReady(), test.ready)
+		if stored.CertificateReady() != test.certReady {
+			t.Errorf("%s: CertificateReady = %v; want %v", test.name, stored.CertificateReady(), test.certReady)
 		}
 	}
 
@@ -223,4 +225,26 @@ func TestStoredTunnelRequiresSerdeFields(t *testing.T) {
 			t.Errorf("missing %s was accepted", field)
 		}
 	}
+}
+
+func TestCertificateReadyHonorsExpiry(t *testing.T) {
+	now := uint64(1_700_000_000_000)
+	state := protocol.CertificateState{Type: protocol.CertificateReady, Certificate: "C", Chain: "CH"}
+	future := StoredTunnel{Certificate: &protocol.CertificateInfo{ID: "cert", State: withExpiry(state, clock.ISO(now+1))}}
+	if !future.CertificateReadyAt(now) {
+		t.Fatal("a future certificate was not ready")
+	}
+	expired := StoredTunnel{Certificate: &protocol.CertificateInfo{ID: "cert", State: withExpiry(state, clock.ISO(now))}}
+	if expired.CertificateReadyAt(now) {
+		t.Fatal("an expired certificate was ready")
+	}
+	invalid := StoredTunnel{Certificate: &protocol.CertificateInfo{ID: "cert", State: withExpiry(state, "not-a-date")}}
+	if invalid.CertificateReadyAt(now) {
+		t.Fatal("an unreadable expiry was ready")
+	}
+}
+
+func withExpiry(state protocol.CertificateState, expiry string) protocol.CertificateState {
+	state.Expiry = expiry
+	return state
 }
