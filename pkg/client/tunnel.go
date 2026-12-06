@@ -940,7 +940,7 @@ func (t *Tunnel) refreshCertificate() {
 		renewed.CertificateExpiry = info.State.Expiry
 		acceptor, err := acceptorConfig(&renewed)
 		if err != nil {
-			slog.Warn("ignoring renewed certificate that does not match the key", "error", err)
+			slog.Warn("ignoring invalid renewed certificate", "error", err)
 			continue
 		}
 		t.acceptorMu.Lock()
