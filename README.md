@@ -159,13 +159,18 @@ without it they skip explicitly.
 - P2P v3/v2 encrypt offer/answer metadata with a code-derived AEAD and bind the
   pairing HMAC to the TLS exporter. `--relay-only` skips ICE/STUN/QUIC entirely
   and never discloses local candidates; combine it with TURN or a proxy for IP
-  privacy. The server still sees connection source IPs, timing, and frame sizes.
+  privacy. `--private-mode` also forces the relay, pads every relay frame to a
+  fixed 32 KiB cell, and adds idle cover traffic; both peers must opt in. It
+  hides record-level frame sizes, but not total volume, timing, or source IPs.
+  Without private mode the server still sees connection source IPs, timing, and
+  frame sizes.
   P2P room logs do not contain nameplates, tokens, source IPs, or ICE metadata.
   `--sas <6 digits>` can require an out-of-band SAS comparison;
   `--expect-identity <fingerprint>` can require a pinned Ed25519 identity;
   `--code-file <path>` keeps the room code out of argv/stderr.
-- Blind Peer P0 is complete: v3 one-time pairing, Ed25519 identity/TOFU/QR/SAS,
-  metadata log redaction, relay-only privacy, P2P v1 removal, direct QUIC
+- Blind Peer P0 is complete, and P1 now includes optional private mode: v3
+  one-time pairing, Ed25519 identity/TOFU/QR/SAS, metadata log redaction,
+  relay-only privacy, fixed-cell private relay, P2P v1 removal, direct QUIC
   identity/ALPN regression coverage, and `--code-file` are implemented. Direct
   QUIC also locks Go 1.26's hybrid post-quantum key exchange
   (`X25519MLKEM768`/`SecP256r1MLKEM768`; key exchange only). Use

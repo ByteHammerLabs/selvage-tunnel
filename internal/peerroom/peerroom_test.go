@@ -144,6 +144,38 @@ func mustDialV2(t *testing.T, server *httptest.Server, room string) *websocket.C
 	return conn
 }
 
+func TestPrivateModeRequiresBothPeers(t *testing.T) {
+	cases := []struct {
+		name    string
+		creator bool
+		joiner  bool
+		want    bool
+	}{
+		{name: "both", creator: true, joiner: true, want: true},
+		{name: "creator only", creator: true, joiner: false, want: false},
+		{name: "joiner only", creator: false, joiner: true, want: false},
+		{name: "neither", creator: false, joiner: false, want: false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, server := newTestServer(t, peerroom.Config{})
+			code, err := peerproto.NewCode()
+			if err != nil {
+				t.Fatalf("new code: %v", err)
+			}
+			creator := mustDialV2(t, server, code)
+			joiner := mustDialV2(t, server, code)
+			writeText(t, creator, peerproto.Join{Type: peerproto.TypeJoin, Role: peerproto.RoleCreator, Private: testCase.creator, Client: peerproto.Client{Version: "test"}})
+			writeText(t, joiner, peerproto.Join{Type: peerproto.TypeJoin, Role: peerproto.RoleJoiner, Private: testCase.joiner, Client: peerproto.Client{Version: "test"}})
+			creatorJoined := readJSON[peerproto.Joined](t, creator)
+			joinerJoined := readJSON[peerproto.Joined](t, joiner)
+			if creatorJoined.Private != testCase.want || joinerJoined.Private != testCase.want {
+				t.Fatalf("private = %v/%v, want %v", creatorJoined.Private, joinerJoined.Private, testCase.want)
+			}
+		})
+	}
+}
+
 func pairV2(t *testing.T, server *httptest.Server, room string) (*websocket.Conn, *websocket.Conn, peerproto.Relay, peerproto.Relay) {
 	t.Helper()
 	creator := mustDialV2(t, server, room)

@@ -34,6 +34,8 @@ type Config struct {
 	// PortMin/PortMax restrict the ICE UDP port range; 0 lets the system pick.
 	PortMin uint16
 	PortMax uint16
+	// PrivateMode forces the relay and pads every relay cell to a fixed size.
+	PrivateMode bool
 	// V2Pairing uses the v2 pairing protocol with a 26-character code. It is
 	// a transition mode for servers that do not support v3 yet.
 	V2Pairing bool
@@ -76,7 +78,9 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		return nil, err
 	}
 	transports := cfg.Transports
-	if transports == nil {
+	if cfg.PrivateMode {
+		transports = []string{}
+	} else if transports == nil {
 		transports = []string{p2p.TransportICEQUIC}
 	}
 	version := p2p.VersionV3
@@ -105,7 +109,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		alpn = cfg.Client.Brand().Protocol.P2PALPNV3
 		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomainV3
 	}
-	signaler, err := dialSignaler(ctx, cfg.Client, roomID, secret, creator, transports, version)
+	signaler, err := dialSignaler(ctx, cfg.Client, roomID, secret, creator, transports, version, cfg.PrivateMode)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +135,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		Secret:           []byte(secret),
 		URLs:             urls,
 		DirectBudget:     cfg.DirectBudget,
-		DisableDirect:    !signaler.direct,
+		DisableDirect:    !signaler.direct || cfg.PrivateMode,
 		PortMin:          cfg.PortMin,
 		PortMax:          cfg.PortMax,
 		Net:              cfg.net,

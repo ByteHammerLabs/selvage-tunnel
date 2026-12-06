@@ -63,6 +63,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	flags.Var(&stuns, "stun", "STUN/TURN URL (repeatable; default SELVAGE_P2P_STUN)")
 	flags.Var(&transports, "transport", "transport name (repeatable; default ice-quic)")
 	relayOnly := flags.Bool("relay-only", false, "force the relay path")
+	privateMode := flags.Bool("private-mode", false, "force relay with fixed-size padded/cover cells")
 	codeFile := flags.String("code-file", "", "read/write the room code from a 0600 file")
 	v2Pairing := flags.Bool("v2-pairing", false, "use v2 pairing with a 26-character code (transition for old servers)")
 	expectedSAS := flags.String("sas", "", "require this six-digit SAS (compare it out of band)")
@@ -106,14 +107,14 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	if len(stuns) == 0 {
 		stuns = envList(apiClient.Brand().Env("P2P_STUN"))
 	}
-	if len(transports) == 0 && !*relayOnly {
+	if len(transports) == 0 && !*relayOnly && !*privateMode {
 		transports = envList(apiClient.Brand().Env("P2P_TRANSPORTS"))
 	}
-	if len(transports) == 0 && !*relayOnly {
+	if len(transports) == 0 && !*relayOnly && !*privateMode {
 		transports = []string{"ice-quic"}
 	}
 	selected := []string(transports)
-	if *relayOnly {
+	if *relayOnly || *privateMode {
 		selected = []string{}
 	}
 	if !*v2Pairing {
@@ -171,6 +172,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 		PortMin:          uint16(*portMin),
 		PortMax:          uint16(*portMax),
 		V2Pairing:        *v2Pairing,
+		PrivateMode:      *privateMode,
 		ExpectedSAS:      *expectedSAS,
 		ExpectedIdentity: *expectedIdentity,
 	}
