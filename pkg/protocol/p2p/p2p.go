@@ -1,4 +1,4 @@
-// Package p2p is the public wire contract for the selvage-tunnel peer mode
+// Package p2p is the public wire contract for the strandtunnel peer mode
 // (docs/P2P.md). It contains the shared wire types and the small v2 signaling
 // AEAD helpers; it does not import the ICE/QUIC transport or the server room
 // implementation.
@@ -23,9 +23,6 @@ import (
 type Version string
 
 const (
-	// VersionV1 is the legacy pairing protocol. It is not blind against a
-	// malicious signaling/relay server; it remains for compatibility.
-	VersionV1 Version = "v1"
 	// VersionV2 separates the rendezvous room ID from the pairing secret and
 	// binds the pairing HMAC to the TLS exporter (see ADR-016).
 	VersionV2 Version = "v2"

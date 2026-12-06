@@ -13,29 +13,23 @@ import (
 // in config/brand.json; changing them is a protocol change, not a cosmetic
 // rename.
 type Protocol struct {
-	BridgeSubprotocol         string `json:"bridge_subprotocol"`
-	P2PSubprotocol            string `json:"p2p_subprotocol"`
-	P2PRelaySubprotocol       string `json:"p2p_relay_subprotocol"`
-	P2PLegacySubprotocol      string `json:"p2p_legacy_subprotocol"`
-	P2PLegacyRelaySubprotocol string `json:"p2p_legacy_relay_subprotocol"`
-	P2PSubprotocolV2          string `json:"p2p_subprotocol_v2"`
-	P2PRelaySubprotocolV2     string `json:"p2p_relay_subprotocol_v2"`
-	P2PSubprotocolV3          string `json:"p2p_subprotocol_v3"`
-	P2PRelaySubprotocolV3     string `json:"p2p_relay_subprotocol_v3"`
-	P2PALPN                   string `json:"p2p_alpn"`
-	P2PALPNV2                 string `json:"p2p_alpn_v2"`
-	P2PALPNV3                 string `json:"p2p_alpn_v3"`
-	P2PSASDomain              string `json:"p2p_sas_domain"`
-	P2PSASDomainV2            string `json:"p2p_sas_domain_v2"`
-	P2PSASDomainV3            string `json:"p2p_sas_domain_v3"`
-	P2PCertCommonName         string `json:"p2p_cert_common_name"`
-	MeshMagic                 string `json:"mesh_magic"`
-	MeshAcceptLabel           string `json:"mesh_accept_label"`
-	MeshDialLabel             string `json:"mesh_dial_label"`
-	ForwardMagic              string `json:"forward_magic"`
-	ForwardLabel              string `json:"forward_label"`
-	ControlAuthHeader         string `json:"control_auth_header"`
-	ControlLabel              string `json:"control_label"`
+	BridgeSubprotocol     string `json:"bridge_subprotocol"`
+	P2PSubprotocolV2      string `json:"p2p_subprotocol_v2"`
+	P2PRelaySubprotocolV2 string `json:"p2p_relay_subprotocol_v2"`
+	P2PSubprotocolV3      string `json:"p2p_subprotocol_v3"`
+	P2PRelaySubprotocolV3 string `json:"p2p_relay_subprotocol_v3"`
+	P2PALPNV2             string `json:"p2p_alpn_v2"`
+	P2PALPNV3             string `json:"p2p_alpn_v3"`
+	P2PSASDomainV2        string `json:"p2p_sas_domain_v2"`
+	P2PSASDomainV3        string `json:"p2p_sas_domain_v3"`
+	P2PCertCommonName     string `json:"p2p_cert_common_name"`
+	MeshMagic             string `json:"mesh_magic"`
+	MeshAcceptLabel       string `json:"mesh_accept_label"`
+	MeshDialLabel         string `json:"mesh_dial_label"`
+	ForwardMagic          string `json:"forward_magic"`
+	ForwardLabel          string `json:"forward_label"`
+	ControlAuthHeader     string `json:"control_auth_header"`
+	ControlLabel          string `json:"control_label"`
 }
 
 // Brand is one product profile. All values come from config/brand.json.
@@ -154,21 +148,16 @@ func (b Brand) validate() error {
 		}
 	}
 	protocol := map[string]string{
-		"bridge_subprotocol": b.Protocol.BridgeSubprotocol, "p2p_subprotocol": b.Protocol.P2PSubprotocol,
-		"p2p_relay_subprotocol":        b.Protocol.P2PRelaySubprotocol,
-		"p2p_legacy_subprotocol":       b.Protocol.P2PLegacySubprotocol,
-		"p2p_legacy_relay_subprotocol": b.Protocol.P2PLegacyRelaySubprotocol,
-		"p2p_subprotocol_v2":           b.Protocol.P2PSubprotocolV2,
-		"p2p_relay_subprotocol_v2":     b.Protocol.P2PRelaySubprotocolV2,
-		"p2p_subprotocol_v3":           b.Protocol.P2PSubprotocolV3,
-		"p2p_relay_subprotocol_v3":     b.Protocol.P2PRelaySubprotocolV3,
-		"p2p_alpn":                     b.Protocol.P2PALPN,
-		"p2p_alpn_v2":                  b.Protocol.P2PALPNV2,
-		"p2p_alpn_v3":                  b.Protocol.P2PALPNV3,
-		"p2p_sas_domain":               b.Protocol.P2PSASDomain,
-		"p2p_sas_domain_v2":            b.Protocol.P2PSASDomainV2,
-		"p2p_sas_domain_v3":            b.Protocol.P2PSASDomainV3,
-		"mesh_magic":                   b.Protocol.MeshMagic, "mesh_accept_label": b.Protocol.MeshAcceptLabel,
+		"bridge_subprotocol":       b.Protocol.BridgeSubprotocol,
+		"p2p_subprotocol_v2":       b.Protocol.P2PSubprotocolV2,
+		"p2p_relay_subprotocol_v2": b.Protocol.P2PRelaySubprotocolV2,
+		"p2p_subprotocol_v3":       b.Protocol.P2PSubprotocolV3,
+		"p2p_relay_subprotocol_v3": b.Protocol.P2PRelaySubprotocolV3,
+		"p2p_alpn_v2":              b.Protocol.P2PALPNV2,
+		"p2p_alpn_v3":              b.Protocol.P2PALPNV3,
+		"p2p_sas_domain_v2":        b.Protocol.P2PSASDomainV2,
+		"p2p_sas_domain_v3":        b.Protocol.P2PSASDomainV3,
+		"mesh_magic":               b.Protocol.MeshMagic, "mesh_accept_label": b.Protocol.MeshAcceptLabel,
 		"mesh_dial_label": b.Protocol.MeshDialLabel, "forward_magic": b.Protocol.ForwardMagic,
 		"forward_label": b.Protocol.ForwardLabel, "control_auth_header": b.Protocol.ControlAuthHeader,
 		"control_label": b.Protocol.ControlLabel,

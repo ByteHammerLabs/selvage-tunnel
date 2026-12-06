@@ -336,7 +336,7 @@ func roomKey(version peerproto.Version, code string) string {
 }
 
 func validVersion(version peerproto.Version) bool {
-	return version == peerproto.VersionV1 || version == peerproto.VersionV2 || version == peerproto.VersionV3
+	return version == peerproto.VersionV2 || version == peerproto.VersionV3
 }
 
 func validRoom(version peerproto.Version, code string) bool {
@@ -353,9 +353,6 @@ func newRoom(manager *Manager, version peerproto.Version, code string, cfg Confi
 	}
 	creatorToken := hex.EncodeToString(raw[:32])
 	joinerToken := hex.EncodeToString(raw[32:])
-	if version == peerproto.VersionV1 {
-		joinerToken = creatorToken
-	}
 	room := &room{
 		manager:     manager,
 		key:         roomKey(version, code),

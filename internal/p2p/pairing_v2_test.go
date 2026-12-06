@@ -158,42 +158,10 @@ func v3Config(t *testing.T, relay net.Conn) Config {
 	}
 }
 
-func v1Config(t *testing.T, relay net.Conn) Config {
-	t.Helper()
-	brand := protocol.DefaultBrand()
-	code, err := peerproto.NewCode()
-	if err != nil {
-		t.Fatalf("new code: %v", err)
-	}
-	return Config{
-		Relay:     func(context.Context) (net.Conn, error) { return relay, nil },
-		Secret:    []byte(code),
-		Version:   VersionV1,
-		ALPN:      brand.Protocol.P2PALPN,
-		SASDomain: brand.Protocol.P2PSASDomain,
-	}
-}
-
-// TestRelayTLSMITM is the POC gate. v1 remains relayable for compatibility
-// (documented legacy limitation); v2 must reject the same MITM because the
-// HMAC is bound to each TLS session's exporter.
+// TestRelayTLSMITM is the POC gate: v2/v3 must reject a relay that terminates
+// TLS and forwards the HMAC because the HMAC is bound to each TLS session.
 func TestRelayTLSMITM(t *testing.T) {
 	brand := protocol.DefaultBrand()
-
-	t.Run("v1-legacy", func(t *testing.T) {
-		control, accept := mitmRelay(t, brand.Protocol.P2PALPN)
-		cfgA := v1Config(t, control)
-		cfgB := v1Config(t, accept)
-		cfgB.Secret = cfgA.Secret
-		a, b := openRelayPair(t, cfgA, cfgB)
-		if a.err != nil || b.err != nil {
-			t.Fatalf("v1 MITM: controlling=%v acceptor=%v", a.err, b.err)
-		}
-		// The MITM has a readable plaintext stream on both sides; this is the
-		// known v1 limitation, not a v2 regression.
-		_ = a.stream.Close()
-		_ = b.stream.Close()
-	})
 
 	t.Run("v2-channel-binding", func(t *testing.T) {
 		control, accept := mitmRelay(t, brand.Protocol.P2PALPNV2)

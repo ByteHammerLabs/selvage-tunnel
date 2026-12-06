@@ -60,7 +60,6 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	flags.Var(&stuns, "stun", "STUN/TURN URL (repeatable; default SELVAGE_P2P_STUN)")
 	flags.Var(&transports, "transport", "transport name (repeatable; default ice-quic)")
 	relayOnly := flags.Bool("relay-only", false, "force the relay path")
-	legacyPairing := flags.Bool("legacy-pairing", false, "use the legacy v1 pairing (not blind against a malicious server)")
 	v2Pairing := flags.Bool("v2-pairing", false, "use v2 pairing with a 26-character code (transition for old servers)")
 	expectedSAS := flags.String("sas", "", "require this six-digit SAS (compare it out of band)")
 	expectedIdentity := flags.String("expect-identity", "", "require this peer identity fingerprint")
@@ -73,10 +72,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	if *portMin > 65535 || *portMax > 65535 || (*portMax != 0 && *portMin > *portMax) {
 		return fmt.Errorf("invalid ICE port range %d-%d", *portMin, *portMax)
 	}
-	if *legacyPairing && *v2Pairing {
-		return fmt.Errorf("--legacy-pairing and --v2-pairing are mutually exclusive")
-	}
-	if *expectedIdentity != "" && (*legacyPairing || *v2Pairing) {
+	if *expectedIdentity != "" && *v2Pairing {
 		return fmt.Errorf("--expect-identity requires v3 pairing")
 	}
 	if *expectedIdentity != "" && !peerproto.ValidIdentityFingerprint(*expectedIdentity) {
@@ -105,7 +101,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	if *relayOnly {
 		selected = []string{}
 	}
-	if !*legacyPairing && !*v2Pairing {
+	if !*v2Pairing {
 		if identity, err := peerclient.LoadIdentity(apiClient); err == nil {
 			_, _ = fmt.Fprintf(stderr, "identity: %s\n", identity.Fingerprint)
 			_, _ = fmt.Fprintf(stderr, "identity qr: %s://peer/%s\n", apiClient.Brand().Name, identity.Fingerprint)
@@ -114,7 +110,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	if creator {
 		var generated string
 		var err error
-		if *legacyPairing || *v2Pairing {
+		if *v2Pairing {
 			generated, err = peerclient.NewCode()
 		} else {
 			generated, err = peerclient.NewCodeV3()
@@ -125,7 +121,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 		code = generated
 		_, _ = fmt.Fprintf(stderr, "room code: %s\n", code)
 		_, _ = fmt.Fprintln(stderr, "waiting for peer...")
-	} else if !validPeerCode(code, *legacyPairing || *v2Pairing) {
+	} else if !validPeerCode(code, *v2Pairing) {
 		return fmt.Errorf("invalid room code")
 	} else {
 		_, _ = fmt.Fprintf(stderr, "joining room %s...\n", code)
@@ -137,13 +133,9 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 		DirectBudget:     *directTimeout,
 		PortMin:          uint16(*portMin),
 		PortMax:          uint16(*portMax),
-		LegacyPairing:    *legacyPairing,
 		V2Pairing:        *v2Pairing,
 		ExpectedSAS:      *expectedSAS,
 		ExpectedIdentity: *expectedIdentity,
-	}
-	if config.LegacyPairing {
-		_, _ = fmt.Fprintln(stderr, "warning: legacy v1 pairing is not blind against a malicious signaling/relay server")
 	}
 	if len(config.STUN) == 0 {
 		_, _ = fmt.Fprintln(stderr, "stun: (host candidates only)")
@@ -237,8 +229,8 @@ func runPeerVerify(apiClient *client.Client, arguments []string, stdout io.Write
 	return nil
 }
 
-func validPeerCode(code string, legacy bool) bool {
-	if legacy {
+func validPeerCode(code string, v2 bool) bool {
+	if v2 {
 		return peerproto.ValidCode(code)
 	}
 	return peerproto.ValidCodeV3(code)

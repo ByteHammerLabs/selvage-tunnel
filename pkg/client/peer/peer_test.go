@@ -22,7 +22,7 @@ import (
 func newPeerServer(t *testing.T) (*httptest.Server, *client.Client) {
 	t.Helper()
 	manager := peerroom.NewManager(peerroom.Config{})
-	server := httptest.NewServer(&api.App{Peer: manager, PeerAllowV1: true})
+	server := httptest.NewServer(&api.App{Peer: manager})
 	t.Cleanup(func() {
 		manager.Close()
 		server.Close()
@@ -41,16 +41,15 @@ func pair(t *testing.T, transports []string) (*peerclient.Session, *peerclient.S
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}
-	return pairCode(t, apiClient, code, transports, false)
+	return pairCode(t, apiClient, code, transports)
 }
 
-func pairCode(t *testing.T, apiClient *client.Client, code string, transports []string, legacy bool) (*peerclient.Session, *peerclient.Session) {
+func pairCode(t *testing.T, apiClient *client.Client, code string, transports []string) (*peerclient.Session, *peerclient.Session) {
 	t.Helper()
 	config := peerclient.Config{
-		Client:        apiClient,
-		Transports:    transports,
-		DirectBudget:  10 * time.Second,
-		LegacyPairing: legacy,
+		Client:       apiClient,
+		Transports:   transports,
+		DirectBudget: 10 * time.Second,
 	}
 	return pairWithConfig(t, code, config)
 }
@@ -175,17 +174,6 @@ func TestPeerInvalidCode(t *testing.T) {
 	}
 }
 
-func TestPeerLegacyPairing(t *testing.T) {
-	_, apiClient := newPeerServer(t)
-	code, err := peerclient.NewCode()
-	if err != nil {
-		t.Fatalf("new code: %v", err)
-	}
-	host, join := pairCode(t, apiClient, code, []string{}, true)
-	checkSAS(t, host, join)
-	exchange(t, host, join)
-}
-
 func TestPeerV2Pairing(t *testing.T) {
 	_, apiClient := newPeerServer(t)
 	code, err := peerclient.NewCode()
@@ -298,7 +286,7 @@ func TestPeerV3DoesNotLeakCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse code: %v", err)
 	}
-	host, join := pairCode(t, apiClient, code, []string{}, false)
+	host, join := pairCode(t, apiClient, code, []string{})
 	checkSAS(t, host, join)
 	exchange(t, host, join)
 

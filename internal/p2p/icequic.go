@@ -47,8 +47,11 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	if len(cfg.Secret) == 0 {
 		return nil, ErrNoSecret
 	}
-	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && cfg.RoomID == "" {
-		return nil, errors.New("p2p: v2/v3 room ID is required")
+	if cfg.Version != VersionV2 && cfg.Version != VersionV3 {
+		return nil, fmt.Errorf("p2p: unsupported pairing version %q", cfg.Version)
+	}
+	if cfg.RoomID == "" {
+		return nil, errors.New("p2p: room ID is required")
 	}
 	if cfg.Version == VersionV3 && (cfg.Identity == nil || cfg.Trust == nil) {
 		return nil, ErrNoIdentity
@@ -73,9 +76,15 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 		relayErr = ErrNoRelay
 	}
 
-	directCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
-	directSession, directErr := openDirect(directCtx, cfg, controlling, cert)
-	cancel()
+	var directSession *Session
+	var directErr error
+	if cfg.DisableDirect {
+		directErr = errors.New("p2p: direct is disabled")
+	} else {
+		directCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
+		directSession, directErr = openDirect(directCtx, cfg, controlling, cert)
+		cancel()
+	}
 	directOK := directErr == nil
 
 	useDirect, err := cfg.Signal.Path(ctx, directOK)
@@ -327,8 +336,6 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 		} else {
 			authErr = authenticateV2(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
 		}
-	} else {
-		authErr = authenticate(ctx, stream, cfg.Secret, cfg.SASDomain, controlling)
 	}
 	if authErr != nil {
 		_ = stream.Close()
@@ -416,8 +423,6 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 		} else {
 			authErr = authenticateV2(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
 		}
-	} else {
-		authErr = authenticate(ctx, conn, cfg.Secret, cfg.SASDomain, controlling)
 	}
 	if authErr != nil {
 		_ = conn.Close()

@@ -43,7 +43,7 @@ func (f *fakePeerHandler) ValidRelay(version peerproto.Version, _ string, token 
 
 func peerTestServer(t *testing.T, handler PeerHandler) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(&App{Peer: handler, PeerAllowV1: true})
+	server := httptest.NewServer(&App{Peer: handler})
 	t.Cleanup(server.Close)
 	return server
 }
@@ -111,7 +111,7 @@ func TestPeerConnectSubprotocolAndKey(t *testing.T) {
 	missingKey := map[string]string{
 		"Upgrade":                "websocket",
 		"Connection":             "Upgrade",
-		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocol,
+		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocolV2,
 	}
 	if response := peerTestRequest(t, http.MethodGet, target, missingKey); response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("missing key status = %d", response.StatusCode)
@@ -136,7 +136,7 @@ func TestPeerRelayRequiresSubprotocol(t *testing.T) {
 	headers := map[string]string{
 		"Upgrade":                "websocket",
 		"Connection":             "Upgrade",
-		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocol,
+		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocolV2,
 		"Sec-WebSocket-Key":      "dGhlIHNhbXBsZSBub25jZQ==",
 	}
 	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusUpgradeRequired {
@@ -203,7 +203,7 @@ func TestPeerRelayV2RejectsQueryToken(t *testing.T) {
 	}
 }
 
-func TestPeerV1DisabledByDefault(t *testing.T) {
+func TestPeerV1SubprotocolRejected(t *testing.T) {
 	handler := &fakePeerHandler{}
 	server := httptest.NewServer(&App{Peer: handler})
 	t.Cleanup(server.Close)
@@ -212,7 +212,7 @@ func TestPeerV1DisabledByDefault(t *testing.T) {
 	headers := map[string]string{
 		"Upgrade":                "websocket",
 		"Connection":             "Upgrade",
-		"Sec-WebSocket-Protocol": protocol.DefaultBrand().Protocol.P2PSubprotocol,
+		"Sec-WebSocket-Protocol": "opentunnel.p2p.v1",
 	}
 	if response := peerTestRequest(t, http.MethodGet, target, headers); response.StatusCode != http.StatusUpgradeRequired {
 		t.Fatalf("v1 status = %d, want %d", response.StatusCode, http.StatusUpgradeRequired)

@@ -168,11 +168,8 @@ func (r *room) validRelay(token string) bool {
 	if r.closed {
 		return false
 	}
-	if r.version == peerproto.VersionV2 || r.version == peerproto.VersionV3 {
-		return (r.relay[0] == nil && tokenEqual(token, r.relayTokens[0])) ||
-			(r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]))
-	}
-	return (r.relay[0] == nil || r.relay[1] == nil) && tokenEqual(token, r.relayTokens[0])
+	return (r.relay[0] == nil && tokenEqual(token, r.relayTokens[0])) ||
+		(r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]))
 }
 
 func (r *room) attachRelay(relay *relayPeer, token string) error {
@@ -182,29 +179,15 @@ func (r *room) attachRelay(relay *relayPeer, token string) error {
 		return errClosed
 	}
 	var slot int
-	if r.version == peerproto.VersionV2 || r.version == peerproto.VersionV3 {
-		switch {
-		case r.relay[0] == nil && tokenEqual(token, r.relayTokens[0]):
-			slot = 0
-		case r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]):
-			slot = 1
-		case tokenEqual(token, r.relayTokens[0]) || tokenEqual(token, r.relayTokens[1]):
-			return errRelayFull
-		default:
-			return errInvalidRelay
-		}
-	} else {
-		if !tokenEqual(token, r.relayTokens[0]) {
-			return errInvalidRelay
-		}
-		switch {
-		case r.relay[0] == nil:
-			slot = 0
-		case r.relay[1] == nil:
-			slot = 1
-		default:
-			return errRelayFull
-		}
+	switch {
+	case r.relay[0] == nil && tokenEqual(token, r.relayTokens[0]):
+		slot = 0
+	case r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]):
+		slot = 1
+	case tokenEqual(token, r.relayTokens[0]) || tokenEqual(token, r.relayTokens[1]):
+		return errRelayFull
+	default:
+		return errInvalidRelay
 	}
 	relay.room = r
 	r.relay[slot] = relay
