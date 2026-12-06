@@ -159,9 +159,11 @@ without it they skip explicitly.
 - P2P v3/v2 encrypt offer/answer metadata with a code-derived AEAD and bind the
   pairing HMAC to the TLS exporter. `--relay-only` skips ICE/STUN/QUIC entirely
   and never discloses local candidates; combine it with TURN or a proxy for IP
-  privacy. `--private-mode` also forces the relay, pads every relay frame to a
-  fixed 32 KiB cell, and adds idle cover traffic; both peers must opt in. It
-  hides record-level frame sizes, but not total volume, timing, or source IPs.
+  privacy. `--private-mode` also forces the relay, seals every relay frame as
+  a fixed 32 KiB AEAD cell (v2), and adds idle cover traffic; both peers must
+  opt in and negotiate `private_version=2`. It hides cell lengths, cover
+  markers, and TLS record sizes from the relay, but not total volume, timing,
+  or source IPs.
   Without private mode the server still sees connection source IPs, timing, and
   frame sizes. `--relay-url` (repeatable; `SELVAGE_P2P_RELAY_URLS`) adds an
   ordered pool of relay base URLs; the server-provided relay is tried first and
