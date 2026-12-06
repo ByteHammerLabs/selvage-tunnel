@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { loadBrand, type Brand } from "../brand.js";
 import { isValidProfile } from "../protocol/names.js";
 import type { Identity, PendingIdentity, StoredTunnel } from "./types.js";
@@ -31,8 +32,24 @@ async function readOptional(path: string): Promise<string | null> {
 }
 
 async function writeSecret(path: string, content: string): Promise<void> {
-  await fs.writeFile(path, content, { mode: 0o600 });
-  await fs.chmod(path, 0o600);
+  const temporary = join(dirname(path), `.${basename(path)}-${randomUUID()}.tmp`);
+  const handle = await fs.open(temporary, "w", 0o600);
+  try {
+    await handle.writeFile(content, "utf8");
+    await handle.sync();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+  try {
+    await fs.rename(temporary, path);
+    await fs.chmod(path, 0o600);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** XDG data storage; profile directories 0700, secret files 0600. */
@@ -109,9 +126,11 @@ export class Storage {
     const pendingText = await readOptional(join(dir, "pending.json"));
     if (pendingText === null) return null;
     const pending = JSON.parse(pendingText) as PendingFile;
+    // Prefer pending-only files. Older stores wrote token/private-key.pem
+    // directly, so fall back to those for resuming an existing pending record.
     const [token, privateKey] = await Promise.all([
-      readOptional(join(dir, "token")),
-      readOptional(join(dir, "private-key.pem")),
+      readOptional(join(dir, "pending-token")).then((value) => value ?? readOptional(join(dir, "token"))),
+      readOptional(join(dir, "pending-private-key.pem")).then((value) => value ?? readOptional(join(dir, "private-key.pem"))),
     ]);
     if (token === null || privateKey === null) {
       throw new Error(`incomplete pending tunnel identity for '${profile}'`);
@@ -121,8 +140,10 @@ export class Storage {
 
   async savePending(profile: string, pending: PendingIdentity): Promise<void> {
     const dir = await this.ensureDir(profile);
-    await writeSecret(join(dir, "token"), pending.token + "\n");
-    await writeSecret(join(dir, "private-key.pem"), pending.privateKey);
+    // Keep pending credentials separate from the active identity; an
+    // interrupted reissue must never overwrite a working certificate/key.
+    await writeSecret(join(dir, "pending-token"), pending.token + "\n");
+    await writeSecret(join(dir, "pending-private-key.pem"), pending.privateKey);
     await writeSecret(join(dir, "pending.json"), pretty({ id: pending.id, hostname: pending.hostname, csr: pending.csr }));
   }
 
@@ -137,7 +158,11 @@ export class Storage {
       hostname: identity.hostname,
       certificateExpiry: identity.certificateExpiry,
     }));
-    await fs.rm(join(dir, "pending.json"), { force: true });
+    await Promise.all([
+      fs.rm(join(dir, "pending.json"), { force: true }),
+      fs.rm(join(dir, "pending-token"), { force: true }),
+      fs.rm(join(dir, "pending-private-key.pem"), { force: true }),
+    ]);
   }
 
   async remove(profile: string): Promise<void> {

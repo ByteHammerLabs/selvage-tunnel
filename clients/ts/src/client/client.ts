@@ -268,7 +268,10 @@ export class Client {
     try {
       await this.api.remove(identity.token, identity.id);
     } catch (error) {
-      throw clientError("Failed to remove tunnel", error);
+      // The server already deleted it (for example, the profile expired).
+      if (!(error instanceof APIError && error.status === 404)) {
+        throw clientError("Failed to remove tunnel", error);
+      }
     }
     await this.storage.remove(profile);
   }
