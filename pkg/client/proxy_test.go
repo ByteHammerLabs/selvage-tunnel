@@ -295,3 +295,19 @@ func TestProxyFromEnvironmentRejectsMalformedURL(t *testing.T) {
 		t.Fatalf("error leaked the proxy URL: %v", err)
 	}
 }
+
+func TestNoProxyBypassesMalformedProxyEnvironment(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://[::1")
+	t.Setenv("http_proxy", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("all_proxy", "")
+	t.Setenv("NO_PROXY", "example.test")
+	t.Setenv("no_proxy", "")
+	config := ProxyFromEnvironment()
+	proxy, err := config.proxyFor("example.test", 80, false)
+	if err != nil || proxy != nil {
+		t.Fatalf("proxyFor = %v, %v; want nil, nil", proxy, err)
+	}
+}

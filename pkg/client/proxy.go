@@ -87,6 +87,9 @@ func ProxyFromEnvironment() *ProxyConfig {
 
 // proxyFor returns the proxy for a ws/wss target; secure=true means wss.
 func (c *ProxyConfig) proxyFor(host string, port uint16, secure bool) (*url.URL, error) {
+	if c.bypass(host, port) {
+		return nil, nil
+	}
 	environment := c.httpProxy
 	environmentErr := c.httpErr
 	if secure {
@@ -104,9 +107,6 @@ func (c *ProxyConfig) proxyFor(host string, port uint16, secure bool) (*url.URL,
 		if environmentErr != nil {
 			return nil, environmentErr
 		}
-		return nil, nil
-	}
-	if c.bypass(host, port) {
 		return nil, nil
 	}
 	return environment, nil
