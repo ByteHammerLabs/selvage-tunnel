@@ -68,7 +68,7 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	var relayConn net.Conn
 	var relaySAS, relayPeerIdentity string
 	var relayErr error
-	if cfg.Relay != nil {
+	if cfg.Relay != nil || len(cfg.RelayCandidates) > 0 {
 		relayCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
 		relayStream, relayConn, relaySAS, relayPeerIdentity, relayErr = openRelay(relayCtx, cfg, controlling, cert)
 		cancel()
@@ -350,10 +350,37 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 	return &Session{stream: stream, direct: true, sas: sas, peerIdentity: peerIdentity, conn: qconn, agent: agent}, nil
 }
 
-// openRelay dials the paired relay and wraps it in mutual TLS + the pairing
-// HMAC. The relay only sees TLS ciphertext.
+// openRelay tries the primary relay and then RelayCandidates. Each candidate
+// completes TLS, ALPN, exporter binding, and pairing authentication before it
+// is accepted; a failed candidate is closed and the next one is tried.
 func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certificate) (Stream, net.Conn, string, string, error) {
-	raw, err := cfg.Relay(ctx)
+	dialers := make([]RelayDialer, 0, 1+len(cfg.RelayCandidates))
+	if cfg.Relay != nil {
+		dialers = append(dialers, cfg.Relay)
+	}
+	dialers = append(dialers, cfg.RelayCandidates...)
+	if len(dialers) == 0 {
+		return nil, nil, "", "", ErrNoRelay
+	}
+	var failures []error
+	for _, dial := range dialers {
+		stream, conn, sas, peerIdentity, err := openRelayCandidate(ctx, cfg, controlling, cert, dial)
+		if err == nil {
+			return stream, conn, sas, peerIdentity, nil
+		}
+		failures = append(failures, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if len(failures) == 1 {
+		return nil, nil, "", "", failures[0]
+	}
+	return nil, nil, "", "", errors.Join(failures...)
+}
+
+func openRelayCandidate(ctx context.Context, cfg Config, controlling bool, cert tls.Certificate, dial RelayDialer) (Stream, net.Conn, string, string, error) {
+	raw, err := dial(ctx)
 	if err != nil {
 		return nil, nil, "", "", err
 	}

@@ -401,6 +401,39 @@ func (s *signaler) Close() {
 	})
 }
 
+func (s *signaler) relayRequest() (http.Header, []string) {
+	headers := http.Header{}
+	subprotocols := []string{s.wire.P2PRelaySubprotocolV2}
+	headers.Set("Authorization", "Bearer "+s.relayToken)
+	if s.version == p2p.VersionV3 {
+		subprotocols = []string{s.wire.P2PRelaySubprotocolV3}
+	}
+	return headers, subprotocols
+}
+
+// relayDialers returns one dialer per candidate in the configured order. The
+// p2p layer runs TLS and pairing authentication per candidate, so a WebSocket
+// that succeeds but fails TLS/auth can fall through to the next one.
+func (s *signaler) relayDialers() []p2p.RelayDialer {
+	targets, _ := relayPoolTargets(s.base, s.relayEndpoint, s.relayURLs)
+	if len(targets) == 0 {
+		return nil
+	}
+	headers, subprotocols := s.relayRequest()
+	dialers := make([]p2p.RelayDialer, 0, len(targets))
+	for _, target := range targets {
+		target := target
+		dialers = append(dialers, func(ctx context.Context) (net.Conn, error) {
+			conn, err := s.dialRelayTarget(ctx, target, headers, subprotocols)
+			if err != nil {
+				return nil, err
+			}
+			return newRelayConn(conn, s.private), nil
+		})
+	}
+	return dialers
+}
+
 func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	if s.relayEndpoint == "" || s.relayToken == "" {
 		return nil, p2p.ErrNoRelay
@@ -409,12 +442,7 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	if len(targets) == 0 {
 		return nil, errors.Join(configErrs...)
 	}
-	headers := http.Header{}
-	subprotocols := []string{s.wire.P2PRelaySubprotocolV2}
-	headers.Set("Authorization", "Bearer "+s.relayToken)
-	if s.version == p2p.VersionV3 {
-		subprotocols = []string{s.wire.P2PRelaySubprotocolV3}
-	}
+	headers, subprotocols := s.relayRequest()
 	var failures []error
 	for index, target := range targets {
 		conn, err := s.dialRelayTarget(ctx, target, headers, subprotocols)

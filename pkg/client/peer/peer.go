@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"time"
 
 	"github.com/pion/stun/v4"
@@ -116,7 +115,13 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	if err != nil {
 		return nil, err
 	}
-	relay := func(ctx context.Context) (net.Conn, error) { return signaler.dialRelay(ctx) }
+	dialers := signaler.relayDialers()
+	var relay p2p.RelayDialer
+	var relayCandidates []p2p.RelayDialer
+	if len(dialers) > 0 {
+		relay = dialers[0]
+		relayCandidates = dialers[1:]
+	}
 	transport := p2p.NewICEQUIC()
 	var identity *peerproto.Identity
 	var trust *peerproto.TrustStore
@@ -135,6 +140,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	config := p2p.Config{
 		Signal:           signaler,
 		Relay:            relay,
+		RelayCandidates:  relayCandidates,
 		Secret:           []byte(secret),
 		URLs:             urls,
 		DirectBudget:     cfg.DirectBudget,
