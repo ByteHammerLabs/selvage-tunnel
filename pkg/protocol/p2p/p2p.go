@@ -83,18 +83,19 @@ const (
 
 // Error codes carried by PeerError.Code.
 const (
-	CodeInvalidJoin    = "invalid_join"
-	CodeInvalidCode    = "invalid_code"
-	CodeRoleTaken      = "role_taken"
-	CodeRoomFull       = "room_full"
-	CodeTooManyRooms   = "too_many_rooms"
-	CodeInvalidMessage = "invalid_message"
-	CodePairTimeout    = "pair_timeout"
-	CodeRoomExpired    = "room_expired"
-	CodeInvalidRelay   = "invalid_relay_token"
-	CodeRelayFull      = "relay_full"
-	CodeInternal       = "internal"
-	CodeJoinTimeout    = "join_timeout"
+	CodeInvalidJoin        = "invalid_join"
+	CodeInvalidCode        = "invalid_code"
+	CodeRoleTaken          = "role_taken"
+	CodeRoomFull           = "room_full"
+	CodeTooManyRooms       = "too_many_rooms"
+	CodeTooManyConnections = "too_many_connections"
+	CodeInvalidMessage     = "invalid_message"
+	CodePairTimeout        = "pair_timeout"
+	CodeRoomExpired        = "room_expired"
+	CodeInvalidRelay       = "invalid_relay_token"
+	CodeRelayFull          = "relay_full"
+	CodeInternal           = "internal"
+	CodeJoinTimeout        = "join_timeout"
 )
 
 // Client is the optional client metadata in Join.

@@ -51,6 +51,11 @@ func parseConfig(content string) (Config, error) {
 	if err := toml.Unmarshal([]byte(content), &document); err != nil {
 		return Config{}, err
 	}
+	for key := range document {
+		if key != "routes" {
+			return Config{}, fmt.Errorf("unknown top-level key %q", key)
+		}
+	}
 	routes := client.Routes{}
 	rawRoutes, ok := document["routes"]
 	if !ok {

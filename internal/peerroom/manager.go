@@ -39,19 +39,22 @@ type Config struct {
 	UsedTTL time.Duration
 	// MaxUsed bounds the tombstone map. The oldest key is evicted first.
 	MaxUsed int
+	// MaxConnectionsPerIP bounds concurrent signaling+relay sockets per source IP.
+	MaxConnectionsPerIP int
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MaxRooms:    peerproto.MaxRooms,
-		JoinTimeout: peerproto.JoinTimeout,
-		PairTimeout: peerproto.PairTimeout,
-		MaxLifetime: peerproto.MaxLifetime,
-		MaxSignal:   peerproto.MaxSignalMessage,
-		MaxRelay:    peerproto.MaxRelayFrame,
-		Queue:       peerproto.MaxSignalingQueue,
-		UsedTTL:     2 * time.Hour,
-		MaxUsed:     4096,
+		MaxRooms:            peerproto.MaxRooms,
+		JoinTimeout:         peerproto.JoinTimeout,
+		PairTimeout:         peerproto.PairTimeout,
+		MaxLifetime:         peerproto.MaxLifetime,
+		MaxSignal:           peerproto.MaxSignalMessage,
+		MaxRelay:            peerproto.MaxRelayFrame,
+		Queue:               peerproto.MaxSignalingQueue,
+		UsedTTL:             2 * time.Hour,
+		MaxUsed:             4096,
+		MaxConnectionsPerIP: 64,
 	}
 }
 
@@ -83,6 +86,9 @@ func (c Config) withDefaults() Config {
 	if c.MaxUsed <= 0 {
 		c.MaxUsed = 4096
 	}
+	if c.MaxConnectionsPerIP <= 0 {
+		c.MaxConnectionsPerIP = 64
+	}
 	return c
 }
 
@@ -104,6 +110,7 @@ type Manager struct {
 	mu     sync.Mutex
 	rooms  map[string]*room
 	used   map[string]time.Time
+	perIP  map[string]int
 	closed bool
 }
 
@@ -113,11 +120,59 @@ func NewManager(cfg Config) *Manager {
 		cfg:   cfg.withDefaults(),
 		rooms: make(map[string]*room),
 		used:  make(map[string]time.Time),
+		perIP: make(map[string]int),
+	}
+}
+
+func remoteIP(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return conn.RemoteAddr().String()
+	}
+	return host
+}
+
+func (m *Manager) acquireIP(conn net.Conn) bool {
+	ip := remoteIP(conn)
+	if ip == "" {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	if m.cfg.MaxConnectionsPerIP > 0 && m.perIP[ip] >= m.cfg.MaxConnectionsPerIP {
+		return false
+	}
+	m.perIP[ip]++
+	return true
+}
+
+func (m *Manager) releaseIP(conn net.Conn) {
+	ip := remoteIP(conn)
+	if ip == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.perIP[ip] <= 1 {
+		delete(m.perIP, ip)
+	} else {
+		m.perIP[ip]--
 	}
 }
 
 // Connect runs one signaling WebSocket from the first join through close.
 func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code string, conn net.Conn) {
+	if !m.acquireIP(conn) {
+		reject(conn, peerproto.CodeTooManyConnections, "too many connections from this address", 1013)
+		return
+	}
+	defer m.releaseIP(conn)
 	if !validVersion(version) {
 		reject(conn, peerproto.CodeInvalidJoin, "invalid protocol version", 1008)
 		return
@@ -197,6 +252,11 @@ func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code s
 // Relay runs one side of the paired byte relay after the API has upgraded the
 // WebSocket. The token is revalidated here to close the race with ValidRelay.
 func (m *Manager) Relay(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn) {
+	if !m.acquireIP(conn) {
+		reject(conn, peerproto.CodeTooManyConnections, "too many connections from this address", 1013)
+		return
+	}
+	defer m.releaseIP(conn)
 	if !validVersion(version) || !validRoom(version, code) || !m.ValidRelay(version, code, token) {
 		reject(conn, peerproto.CodeInvalidRelay, "invalid relay token", 1008)
 		return

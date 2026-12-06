@@ -1,6 +1,8 @@
 package client
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 
@@ -10,6 +12,9 @@ import (
 // home returns the user's home directory, falling back to the system temporary directory when HOME is empty.
 func home() string {
 	if value := os.Getenv("HOME"); value != "" {
+		return value
+	}
+	if value, err := os.UserHomeDir(); err == nil && value != "" {
 		return value
 	}
 	return os.TempDir()
@@ -52,8 +57,15 @@ func stateDirFor(brand protocol.Brand) string {
 }
 
 func runtimeDirFor(brand protocol.Brand) string {
+	var dir string
 	if value := os.Getenv("XDG_RUNTIME_DIR"); value != "" {
-		return filepath.Join(value, brand.StorageDir)
+		dir = filepath.Join(value, brand.StorageDir)
+	} else {
+		dir = filepath.Join(os.TempDir(), brand.StorageDir+"-"+currentUID())
 	}
-	return filepath.Join(os.TempDir(), brand.StorageDir+"-"+currentUID())
+	if len(dir) <= 80 {
+		return dir
+	}
+	sum := sha256.Sum256([]byte(dir))
+	return filepath.Join(os.TempDir(), "st-"+hex.EncodeToString(sum[:8]))
 }

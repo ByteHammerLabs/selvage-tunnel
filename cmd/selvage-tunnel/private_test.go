@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -34,6 +35,15 @@ func TestCreatesAndTightensOwnerOnlyPaths(t *testing.T) {
 	content, _ := os.ReadFile(file)
 	if string(content) != "new" {
 		t.Fatalf("content = %q", content)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tmp-") {
+			t.Fatalf("temporary file left behind: %s", entry.Name())
+		}
 	}
 	log := filepath.Join(dir, "daemon.log")
 	if err := os.WriteFile(log, nil, 0o644); err != nil {
