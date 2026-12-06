@@ -23,10 +23,18 @@ import (
 // reconcileInterval is how often the daemon reconciles routes.
 const reconcileInterval = 2 * time.Second
 
+// tunnelHandle is the subset of client.Tunnel the daemon needs. Keeping it
+// small lets lifecycle tests use a fake without a live API/bridge.
+type tunnelHandle interface {
+	Status() client.Status
+	Close() error
+	SetRoutes(client.Routes) error
+}
+
 // runningTunnel tracks a running tunnel.
 type runningTunnel struct {
 	identity *client.Identity
-	tunnel   *client.Tunnel
+	tunnel   tunnelHandle
 	cancel   context.CancelFunc
 }
 
@@ -195,6 +203,7 @@ func (d *serviceDaemon) check() {
 		running := d.running
 		d.running = nil
 		running.cancel()
+		_ = running.tunnel.Close()
 		d.stopped = true
 		message := "tunnel stopped"
 		if running.tunnel.Status().LastError != nil {

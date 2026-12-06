@@ -36,7 +36,8 @@ func ensureRunning(profile string, arguments []string, brand protocol.Brand) (bo
 		return false, err
 	}
 	command := exec.Command(executable, append([]string{"--profile", profile}, append(arguments, "serve")...)...)
-	command.Env = append(os.Environ(), brand.EnvPrefix+"_DAEMON=1")
+	environment := append(os.Environ(), brandEnvironment()...)
+	command.Env = append(environment, brand.EnvPrefix+"_DAEMON=1")
 	command.Stdin = nil
 	command.Stdout = log
 	command.Stderr = log
@@ -232,26 +233,7 @@ func installSystemd(profile string, arguments []string, brand protocol.Brand) (s
 	if _, err := openServiceLog(log); err != nil {
 		return "", err
 	}
-	quoted := make([]string, 0, len(arguments))
-	for _, argument := range arguments {
-		quoted = append(quoted, systemdQuote(argument))
-	}
-	unit := fmt.Sprintf(`[Unit]
-Description=%s (%s)
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-ExecStart=%s
-Restart=on-failure
-RestartSec=5
-UMask=0077
-StandardOutput=append:%s
-StandardError=append:%s
-
-[Install]
-WantedBy=default.target
-`, brand.DisplayName, profile, strings.Join(quoted, " "), log, log)
+	unit := systemdUnit(profile, arguments, brand, log)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -265,6 +247,33 @@ WantedBy=default.target
 		return "", err
 	}
 	return path, nil
+}
+
+func systemdUnit(profile string, arguments []string, brand protocol.Brand, log string) string {
+	quoted := make([]string, 0, len(arguments))
+	for _, argument := range arguments {
+		quoted = append(quoted, systemdQuote(argument))
+	}
+	environment := ""
+	for _, entry := range append(brandEnvironment(), brand.EnvPrefix+"_DAEMON=1") {
+		environment += "Environment=" + systemdQuote(entry) + "\n"
+	}
+	return fmt.Sprintf(`[Unit]
+Description=%s (%s)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+%sExecStart=%s
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StandardOutput=append:%s
+StandardError=append:%s
+
+[Install]
+WantedBy=default.target
+`, brand.DisplayName, profile, environment, strings.Join(quoted, " "), log, log)
 }
 
 // uninstallSystemd removes the systemd unit on Linux.
@@ -295,6 +304,8 @@ func systemdQuote(argument string) string {
 	}
 	escaped := strings.ReplaceAll(argument, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	escaped = strings.ReplaceAll(escaped, "%", "%%")
+	escaped = strings.ReplaceAll(escaped, "$", "$$")
 	return `"` + escaped + `"`
 }
 
@@ -322,11 +333,32 @@ func installLaunchd(profile string, arguments []string, brand protocol.Brand) (s
 	if _, err := openServiceLog(log); err != nil {
 		return "", err
 	}
+	plist := launchdPlist(profile, arguments, brand, log)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
+		return "", fmt.Errorf("writing %s: %w", path, err)
+	}
+	_ = runQuiet("launchctl", "bootout", launchdDomain()+"/"+brand.LaunchdLabel+"."+profile)
+	if err := runQuiet("launchctl", "bootstrap", launchdDomain(), path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func launchdPlist(profile string, arguments []string, brand protocol.Brand, log string) string {
 	var items strings.Builder
 	for _, argument := range arguments {
 		fmt.Fprintf(&items, "    <string>%s</string>\n", xmlEscape(argument))
 	}
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+	var environment strings.Builder
+	for _, entry := range brandEnvironment() {
+		key, value, _ := strings.Cut(entry, "=")
+		fmt.Fprintf(&environment, "    <key>%s</key>\n    <string>%s</string>\n", xmlEscape(key), xmlEscape(value))
+	}
+	fmt.Fprintf(&environment, "    <key>%s_DAEMON</key>\n    <string>1</string>\n", xmlEscape(brand.EnvPrefix))
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -337,9 +369,7 @@ func installLaunchd(profile string, arguments []string, brand protocol.Brand) (s
 %s  </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>%s_DAEMON</key>
-    <string>1</string>
-  </dict>
+%s  </dict>
   <key>Umask</key>
   <integer>63</integer>
   <key>RunAtLoad</key>
@@ -355,18 +385,7 @@ func installLaunchd(profile string, arguments []string, brand protocol.Brand) (s
   <string>%s</string>
 </dict>
 </plist>
-`, brand.LaunchdLabel, profile, brand.EnvPrefix, items.String(), xmlEscape(log), xmlEscape(log))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
-		return "", fmt.Errorf("writing %s: %w", path, err)
-	}
-	_ = runQuiet("launchctl", "bootout", launchdDomain()+"/"+brand.LaunchdLabel+"."+profile)
-	if err := runQuiet("launchctl", "bootstrap", launchdDomain(), path); err != nil {
-		return "", err
-	}
-	return path, nil
+`, brand.LaunchdLabel, profile, items.String(), environment.String(), xmlEscape(log), xmlEscape(log))
 }
 
 // uninstallLaunchd removes the launchd service on macOS.
@@ -388,6 +407,23 @@ func xmlEscape(value string) string {
 	value = strings.ReplaceAll(value, "<", "&lt;")
 	value = strings.ReplaceAll(value, ">", "&gt;")
 	return value
+}
+
+// brandEnvironment returns the brand-selection environment explicitly, because
+// systemd/launchd do not inherit the user's shell environment. BRAND_FILE is
+// made absolute so the service works from any working directory.
+func brandEnvironment() []string {
+	var environment []string
+	if profile := os.Getenv("BRAND_PROFILE"); profile != "" {
+		environment = append(environment, "BRAND_PROFILE="+profile)
+	}
+	if file := os.Getenv("BRAND_FILE"); file != "" {
+		if absolute, err := filepath.Abs(file); err == nil {
+			file = absolute
+		}
+		environment = append(environment, "BRAND_FILE="+file)
+	}
+	return environment
 }
 
 // serviceArguments converts global client arguments to service startup arguments.

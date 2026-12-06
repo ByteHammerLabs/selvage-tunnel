@@ -276,6 +276,10 @@ func (t *Tunnel) Close() error {
 
 // supervise runs the tunnel supervisor loop.
 func (t *Tunnel) supervise() {
+	// A fatal session ends the supervisor without Close being called. Cancel
+	// the tunnel context so refreshCertificate and any in-flight API polling
+	// stop with it.
+	defer t.cancel()
 	var finalErr error
 	attempt := uint32(0)
 	for t.ctx.Err() == nil {
