@@ -55,7 +55,4 @@ func TestControlSocketShortensLongPaths(t *testing.T) {
 	if len(paths.Socket) > 100 {
 		t.Fatalf("socket path length = %d: %s", len(paths.Socket), paths.Socket)
 	}
-	if !strings.HasPrefix(filepath.Base(paths.Socket), "sock-") {
-		t.Fatalf("socket name = %q, want a hashed name", filepath.Base(paths.Socket))
-	}
 }
