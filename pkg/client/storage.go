@@ -105,15 +105,20 @@ func (s *Storage) Load(profile string) (*Identity, error) {
 	if token == nil || privateKey == nil || certificate == nil || chain == nil {
 		return nil, invalid("incomplete tunnel identity for '%s'", profile)
 	}
-	return &Identity{
-		ID:                file.ID,
-		Hostname:          file.Hostname,
+	identity := &Identity{
+		ID:                strings.TrimSpace(file.ID),
+		Hostname:          strings.TrimSpace(file.Hostname),
 		Token:             strings.TrimSpace(*token),
 		PrivateKey:        *privateKey,
 		Certificate:       *certificate,
 		Chain:             *chain,
 		CertificateExpiry: file.CertificateExpiry,
-	}, nil
+	}
+	if identity.ID == "" || identity.Hostname == "" || identity.Token == "" ||
+		strings.TrimSpace(identity.PrivateKey) == "" || strings.TrimSpace(identity.Certificate) == "" {
+		return nil, invalid("incomplete tunnel identity for '%s'", profile)
+	}
+	return identity, nil
 }
 
 // LoadPending loads a profile's pending identity.
@@ -140,13 +145,18 @@ func (s *Storage) LoadPending(profile string) (*PendingIdentity, error) {
 	if token == nil || privateKey == nil {
 		return nil, invalid("incomplete pending tunnel identity for '%s'", profile)
 	}
-	return &PendingIdentity{
-		ID:         file.ID,
-		Hostname:   file.Hostname,
+	pending := &PendingIdentity{
+		ID:         strings.TrimSpace(file.ID),
+		Hostname:   strings.TrimSpace(file.Hostname),
 		Token:      strings.TrimSpace(*token),
 		PrivateKey: *privateKey,
 		CSR:        file.CSR,
-	}, nil
+	}
+	if pending.ID == "" || pending.Hostname == "" || pending.Token == "" ||
+		strings.TrimSpace(pending.PrivateKey) == "" || strings.TrimSpace(pending.CSR) == "" {
+		return nil, invalid("incomplete pending tunnel identity for '%s'", profile)
+	}
+	return pending, nil
 }
 
 // SavePending writes the pending identity: the token ends with a newline, and the private key and pending.json are mode 0600.

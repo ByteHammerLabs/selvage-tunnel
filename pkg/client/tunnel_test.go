@@ -116,3 +116,28 @@ func TestBridgeAttachTLSErrorsAreFatal(t *testing.T) {
 		})
 	}
 }
+
+func TestCloneRoutesCopiesProxyProtocol(t *testing.T) {
+	proxy := protocol.ProxyV2
+	routes := Routes{"api": protocol.NewRoute("host:443").WithProxyProtocol(&proxy)}
+	clone := cloneRoutes(routes)
+	proxy = protocol.ProxyV1
+	if got := *routes["api"].ProxyProtocol; got != protocol.ProxyV1 {
+		t.Fatalf("source proxy = %q, want v1", got)
+	}
+	if got := *clone["api"].ProxyProtocol; got != protocol.ProxyV2 {
+		t.Fatalf("clone proxy = %q, want v2", got)
+	}
+}
+
+func TestRoutePreambleRejectsUnknownProxyProtocol(t *testing.T) {
+	bad := protocol.ProxyProtocol("v3")
+	if header, ok := routePreamble(protocol.NewRoute("host:443").WithProxyProtocol(&bad), "203.0.113.9:5000", "api.example"); ok || header != nil {
+		t.Fatalf("routePreamble(invalid) = %q, %v; want nil, false", header, ok)
+	}
+	good := protocol.ProxyV1
+	header, ok := routePreamble(protocol.NewRoute("host:443").WithProxyProtocol(&good), "203.0.113.9:5000", "api.example")
+	if !ok || len(header) == 0 {
+		t.Fatalf("routePreamble(v1) = %q, %v", header, ok)
+	}
+}

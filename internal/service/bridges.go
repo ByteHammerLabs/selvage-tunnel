@@ -220,7 +220,7 @@ func (s *Service) Attach(
 	if !crypto.TokenMatches(token, current.TokenHash) {
 		return Attach{Kind: AttachError, Code: "bad_token", Reason: "bad token"}, nil
 	}
-	if !current.CertificateReady() {
+	if !current.CertificateReadyAt(s.Clock.NowMS()) {
 		return Attach{Kind: AttachError, Code: "cert_not_ready", Reason: "certificate not ready"}, nil
 	}
 	if len(routes) == 0 {
@@ -524,7 +524,7 @@ func (s *Service) Route(ctx context.Context, id string, sni string) (Route, erro
 	}
 	s.retireStale(state)
 	outcome := "no_bridge"
-	if !current.CertificateReady() {
+	if !current.CertificateReadyAt(s.Clock.NowMS()) {
 		outcome = "certificate_not_ready"
 	} else if route == nil {
 		outcome = "unknown_route"

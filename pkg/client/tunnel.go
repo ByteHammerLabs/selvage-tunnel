@@ -705,12 +705,10 @@ func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage
 		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: message.Conn, Code: protocol.CodeTooManyConnections})
 		return
 	}
-	var preamble []byte
-	if target.ProxyProtocol != nil {
-		header, err := protocol.ProxyHeader(*target.ProxyProtocol, message.Peer, message.SNI)
-		if err == nil {
-			preamble = header
-		}
+	preamble, ok := routePreamble(target, message.Peer, message.SNI)
+	if !ok {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: message.Conn, Code: protocol.CodeUpstreamIOError})
+		return
 	}
 	channelCtx, cancel := context.WithCancel(ctx)
 	inbound := make(chan inboundItem, inboundQueue)
@@ -988,9 +986,26 @@ func validateRoutes(routes Routes) error {
 func cloneRoutes(routes Routes) Routes {
 	clone := make(Routes, len(routes))
 	for name, route := range routes {
+		if route.ProxyProtocol != nil {
+			proxy := *route.ProxyProtocol
+			route.ProxyProtocol = &proxy
+		}
 		clone[name] = route
 	}
 	return clone
+}
+
+// routePreamble builds the optional PROXY protocol header. The second result is
+// false only when the configured protocol is invalid.
+func routePreamble(target protocol.Route, peer, sni string) ([]byte, bool) {
+	if target.ProxyProtocol == nil {
+		return nil, true
+	}
+	header, err := protocol.ProxyHeader(*target.ProxyProtocol, peer, sni)
+	if err != nil {
+		return nil, false
+	}
+	return header, true
 }
 
 func routeNames(routes Routes) []string {

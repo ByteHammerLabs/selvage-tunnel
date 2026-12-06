@@ -110,7 +110,7 @@ func (s *Service) lockRoutableCluster(ctx context.Context, entry *Entry) (*Entry
 	if state.stale {
 		return s.refresh(ctx, entry, state), nil
 	}
-	if record := state.Record(); record != nil && record.CertificateReady() {
+	if record := state.Record(); record != nil && record.CertificateReadyAt(s.Clock.NowMS()) {
 		return state, nil
 	}
 	if state.generation < s.generation.Load() {
