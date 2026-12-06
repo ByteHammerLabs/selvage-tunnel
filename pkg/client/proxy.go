@@ -17,10 +17,10 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
-// maxProxyResponseHead 对齐上游 `MAX_RESPONSE_HEAD`。
+// maxProxyResponseHead is the maximum proxy response header size.
 const maxProxyResponseHead = 16 * 1024
 
-// ProxyConfig 是本进程的代理设置（启动时从环境变量读取一次）。
+// ProxyConfig holds this process's proxy settings, read once from the environment at startup.
 type ProxyConfig struct {
 	httpProxy  *url.URL
 	httpsProxy *url.URL
@@ -28,8 +28,8 @@ type ProxyConfig struct {
 	noProxy    []string
 }
 
-// ProxyFromEnvironment 对齐上游 `Proxies::from_env`：读取 HTTPS_PROXY / HTTP_PROXY /
-// ALL_PROXY / NO_PROXY（大小写都读），API 与 bridge 共用。
+// ProxyFromEnvironment reads HTTPS_PROXY, HTTP_PROXY,
+// ALL_PROXY, and NO_PROXY (in any case) for both API and bridge traffic.
 func ProxyFromEnvironment() *ProxyConfig {
 	get := func(upper, lower string) *url.URL {
 		value := os.Getenv(upper)
@@ -66,7 +66,7 @@ func ProxyFromEnvironment() *ProxyConfig {
 	}
 }
 
-// proxyFor 返回某个 ws/wss 目标应使用的代理；secure=true 表示 wss。
+// proxyFor returns the proxy for a ws/wss target; secure=true means wss.
 func (c *ProxyConfig) proxyFor(host string, port uint16, secure bool) (*url.URL, error) {
 	environment := c.httpProxy
 	if secure {
@@ -84,8 +84,8 @@ func (c *ProxyConfig) proxyFor(host string, port uint16, secure bool) (*url.URL,
 	return environment, nil
 }
 
-// bypass 判断 NO_PROXY 是否排除 host:port。与上游 matcher 的测试域一致：
-// `*`、精确主机名、domain 后缀、IP、CIDR、可选的 port。localhost 不会被默认绕过。
+// bypass reports whether NO_PROXY excludes host:port. It supports
+// `*`, exact hostnames, domain suffixes, IPs, CIDRs, and an optional port. localhost is not bypassed by default.
 func (c *ProxyConfig) bypass(host string, port uint16) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	ip := net.ParseIP(host)
@@ -125,7 +125,7 @@ func (c *ProxyConfig) bypass(host string, port uint16) bool {
 	return false
 }
 
-// splitNoProxy 拆分 host[:port]；裸 IPv6 与 [IPv6]:port 都支持。
+// splitNoProxy splits host[:port]; bare IPv6 and [IPv6]:port are both supported.
 func splitNoProxy(entry string) (string, uint16, bool) {
 	if strings.HasPrefix(entry, "[") {
 		if host, port, err := net.SplitHostPort(entry); err == nil {
@@ -144,7 +144,7 @@ func splitNoProxy(entry string) (string, uint16, bool) {
 	return entry, 0, true
 }
 
-// authority 对齐上游 `authority(host, port)`：IPv6 加方括号。
+// authority formats host:port, adding brackets around IPv6 addresses.
 func authority(host string, port uint16) string {
 	if strings.Contains(host, ":") {
 		return fmt.Sprintf("[%s]:%d", host, port)
@@ -152,15 +152,15 @@ func authority(host string, port uint16) string {
 	return fmt.Sprintf("%s:%d", host, port)
 }
 
-// dialer 是 bridge 的拨号器：直连或经 http/https 代理 CONNECT。
+// dialer dials bridge connections directly or through an HTTP/HTTPS CONNECT proxy.
 type dialer struct {
 	trust   *Trust
 	proxies *ProxyConfig
 	secure  bool
 }
 
-// DialContext 实现 `http.Transport.DialContext`。它返回**到目标**的原始 TCP
-// （经代理时已完成 CONNECT）；TLS 由 WebSocket 库/HTTP transport 负责。
+// DialContext implements http.Transport.DialContext. It returns a raw TCP
+// connection to the target (with CONNECT completed when using a proxy); TLS is handled by the WebSocket library or HTTP transport.
 func (d *dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
@@ -180,7 +180,7 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (net.
 	return d.tunnel(ctx, proxy, host, uint16(port))
 }
 
-// tunnel 对齐上游 `tunnel()`：连接代理（https 代理先 TLS），发 CONNECT，读响应头。
+// tunnel connects to the proxy (TLS first for HTTPS proxies), sends CONNECT, and reads the response header.
 func (d *dialer) tunnel(ctx context.Context, proxy *url.URL, host string, port uint16) (net.Conn, error) {
 	scheme := strings.ToLower(proxy.Scheme)
 	secure := false
@@ -259,7 +259,7 @@ func mustPort(text string) uint16 {
 	return uint16(port)
 }
 
-// readProxyStatus 对齐上游 `read_status`：逐字节读响应头，避免吞掉后续数据。
+// readProxyStatus reads the response header byte by byte without consuming later data.
 func readProxyStatus(stream net.Conn) (int, error) {
 	reader := bufio.NewReaderSize(stream, 1)
 	head := make([]byte, 0, 128)
@@ -285,7 +285,7 @@ func readProxyStatus(stream net.Conn) (int, error) {
 	return status, nil
 }
 
-// apiTransport 返回 API 使用的 transport：HTTP/2 + 代理 + 信任根。
+// apiTransport returns the API transport: HTTP/2, proxy, and trust roots.
 func apiTransport(trust *Trust, proxies *ProxyConfig) *http.Transport {
 	transport := &http.Transport{
 		TLSClientConfig:   trust.HTTP,
@@ -310,7 +310,7 @@ func requestPort(target *url.URL, secure bool) uint16 {
 	return 80
 }
 
-// bridgeHTTPClient 返回 bridge WebSocket 的 HTTP client：自写 DialContext 负责 CONNECT。
+// bridgeHTTPClient returns the HTTP client for bridge WebSockets; its custom DialContext handles CONNECT.
 func bridgeHTTPClient(trust *Trust, proxies *ProxyConfig, secure bool) *http.Client {
 	transport := &http.Transport{
 		TLSClientConfig: trust.WebSocket,

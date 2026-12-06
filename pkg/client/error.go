@@ -1,9 +1,6 @@
-// Package client 对齐上游 client 实现（pin 见 docs/BASELINE.md）：
-// 创建、持久化并运行一条 Strand Tunnel——API 控制面 + bridge WebSocket + 本地 TLS 终止。
+// Package client creates, stores, and runs a Selvage Tunnel: API control plane, bridge WebSocket, and local TLS termination.
 //
-// 边界：本包是公开可嵌入库，不装 signal handler、不写 stdout、不调用 os.Exit；
-// 进程级行为（信号、stdout、服务安装）只在 cmd/strandtunnel。逐符号结论见
-// docs/FEATURE_PARITY.md §2.39，差异 D199~D210 已登记 §3。
+// Boundary: this package is a public embeddable library; it does not install signal handlers, write to stdout, or call os.Exit. Process-level behavior (signals, stdout, service installation) lives only in cmd/selvage-tunnel.
 package client
 
 import (
@@ -17,87 +14,87 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
-// APIError 对齐上游 `Error::Api`：API 返回的错误体，或状态码的 Cloudflare 文案。
+// APIError is an API error body or a Cloudflare description for a status code.
 type APIError struct {
 	Status  int
 	Tag     string
 	Message string
 }
 
-// Error 对齐上游 `"{tag}: {message} (HTTP {status})"`。
+// Error formats the message as "{tag}: {message} (HTTP {status})".
 func (e *APIError) Error() string {
 	return fmt.Sprintf("%s: %s (HTTP %d)", e.Tag, e.Message, e.Status)
 }
 
-// IOError 对齐上游 `Error::Io`：带上下文的文件/网络 IO 错误。
+// IOError is a file or network I/O error with context.
 type IOError struct {
 	Context string
 	Err     error
 }
 
-// Error 对齐上游 `"{context}: {source}"`。
+// Error formats the message as "{context}: {source}".
 func (e *IOError) Error() string { return e.Context + ": " + e.Err.Error() }
 
-// Unwrap 暴露底层错误。
+// Unwrap exposes the underlying error.
 func (e *IOError) Unwrap() error { return e.Err }
 
-// CorruptError 对齐上游 `Error::Corrupt`：JSON 存储文件损坏。
+// CorruptError indicates a corrupt JSON storage file.
 type CorruptError struct {
 	Path string
 	Err  error
 }
 
-// Error 对齐上游 `"invalid stored data in {path}: {source}"`。
+// Error formats the message as "invalid stored data in {path}: {source}".
 func (e *CorruptError) Error() string {
 	return "invalid stored data in " + e.Path + ": " + e.Err.Error()
 }
 
-// Unwrap 暴露底层 JSON 错误。
+// Unwrap exposes the underlying JSON error.
 func (e *CorruptError) Unwrap() error { return e.Err }
 
-// AttachError 对齐上游 `Error::Attach`：bridge 的 attach_error 码。
+// AttachError carries a bridge attach_error code.
 type AttachError struct{ Code string }
 
-// Error 对齐上游 `"bridge attach failed: {0}"`。
+// Error formats the message as "bridge attach failed: {code}".
 func (e *AttachError) Error() string { return "bridge attach failed: " + e.Code }
 
-// BridgeError 对齐上游 `Error::Bridge`：WebSocket 会话错误。
-// cause 保留底层错误链，供 TLS 验证失败等 fatal 分类使用；Error() 文案不变。
+// BridgeError is a WebSocket session error. cause preserves the underlying
+// error chain for fatal classification; the rendered message is unchanged.
 type BridgeError struct {
 	Message string
 	cause   error
 }
 
-// Error 对齐上游 `"bridge error: {0}"`。
+// Error formats the message as "bridge error: {message}".
 func (e *BridgeError) Error() string { return "bridge error: " + e.Message }
 
-// Unwrap 暴露底层错误，保持 errors.Is / errors.As 可用。
+// Unwrap exposes the underlying error to errors.Is / errors.As.
 func (e *BridgeError) Unwrap() error { return e.cause }
 
-// CertificateError 对齐上游 `Error::CertificateFailed`。
+// CertificateError is a certificate issuance failure.
 type CertificateError struct{ Reason string }
 
-// Error 对齐上游 `"certificate issuance failed: {0}"`。
+// Error formats the message as "certificate issuance failed: {reason}".
 func (e *CertificateError) Error() string { return "certificate issuance failed: " + e.Reason }
 
-// InvalidError 对齐上游 `Error::Invalid`：本地输入/存储不完整。
+// InvalidError indicates incomplete local input or storage.
 type InvalidError struct{ Message string }
 
-// Error 对齐上游 `"{0}"`。
+// Error returns the message.
 func (e *InvalidError) Error() string { return e.Message }
 
-// CryptoError 对齐上游 `Error::Crypto`。
+// CryptoError is a cryptographic failure.
 type CryptoError struct{ Message string }
 
-// Error 对齐上游 `"crypto error: {0}"`。
+// Error formats the message as "crypto error: {message}".
 func (e *CryptoError) Error() string { return "crypto error: " + e.Message }
 
-// invalid 构造一个 InvalidError。
+// invalid constructs an InvalidError.
 func invalid(format string, args ...any) error {
 	return &InvalidError{Message: fmt.Sprintf(format, args...)}
 }
 
-// ioError 对齐上游 `Error::io(context)`。
+// ioError wraps an I/O error with context.
 func ioError(context string, err error) error {
 	if err == nil {
 		return nil
@@ -129,9 +126,9 @@ func isTLSVerificationError(err error) bool {
 	return errors.As(err, &systemRoots)
 }
 
-// IsTransient 对齐上游 `Error::is_transient`：API 可重试状态，或连接/超时/请求阶段的
-// HTTP 失败。仅供 Client.ensure 判断「API 不可达但本地证书仍可用」。
-// TLS 证书验证失败是 fatal，绝不允许回落到本地旧证书。
+// IsTransient reports whether an error is an API retryable status or an HTTP
+// connection, timeout, or request-stage failure. Client.ensure uses it to decide whether a local certificate remains usable while the API is unreachable.
+// Certificate verification failures are fatal.
 func IsTransient(err error) bool {
 	if isTLSVerificationError(err) {
 		return false

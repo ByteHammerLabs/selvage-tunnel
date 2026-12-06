@@ -15,7 +15,7 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
-// apiServer 对齐上游 `server(statuses)`：依次返回状态码，用完后 200 + tunnel JSON。
+// apiServer returns the given status codes in order, then 200 with a tunnel JSON body.
 func apiServer(t *testing.T, statuses []int) (*API, *atomic.Int64) {
 	t.Helper()
 	var count atomic.Int64
@@ -28,7 +28,7 @@ func apiServer(t *testing.T, statuses []int) (*API, *atomic.Int64) {
 		writer.Header().Set("Content-Type", "text/html")
 		writer.WriteHeader(status)
 		if status == http.StatusOK {
-			_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.strandtunnel.example","state":"offline"}`))
+			_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.selvage-tunnel.example","state":"offline"}`))
 			return
 		}
 		_, _ = writer.Write([]byte("<html><body>error code: 525</body></html>"))
@@ -106,7 +106,7 @@ func TestAPIDoesNotRetryClientErrors(t *testing.T) {
 	}
 }
 
-// countingTransport 模拟连接建立前的失败。
+// countingTransport simulates a failure before the connection is established.
 type countingTransport struct{ count atomic.Int64 }
 
 func (transport *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -127,14 +127,14 @@ func TestAPIRetriesConnectionFailures(t *testing.T) {
 	}
 }
 
-// timeoutFailure 模拟请求已发出后读超时（响应阶段），不是连接建立前失败。
+// timeoutFailure simulates a read timeout after the request has been sent (response phase), not a failure before connection establishment.
 type timeoutFailure struct{}
 
 func (timeoutFailure) Error() string   { return "i/o timeout" }
 func (timeoutFailure) Timeout() bool   { return true }
 func (timeoutFailure) Temporary() bool { return true }
 
-// timeoutTransport 统计尝试次数并返回读超时；http.Client 会把它包进 *url.Error。
+// timeoutTransport counts attempts and returns a read timeout; http.Client wraps it in *url.Error.
 type timeoutTransport struct{ count atomic.Int64 }
 
 func (transport *timeoutTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -142,8 +142,8 @@ func (transport *timeoutTransport) RoundTrip(*http.Request) (*http.Response, err
 	return nil, &net.OpError{Op: "read", Net: "tcp", Err: timeoutFailure{}}
 }
 
-// TestAPIDoesNotRetryCreationAfterAReadTimeout 对齐上游 `api.rs:179-184`：
-// `Repeat::Once` 只重试连接建立前的失败，响应超时不得重发 POST /api/tunnel。
+// TestAPIDoesNotRetryCreationAfterAReadTimeout verifies that a one-shot request
+// retries only failures before the connection is established; a response timeout must not resend POST /api/tunnel.
 func TestAPIDoesNotRetryCreationAfterAReadTimeout(t *testing.T) {
 	transport := &timeoutTransport{}
 	base, _ := url.Parse("http://example.invalid")
@@ -157,7 +157,7 @@ func TestAPIDoesNotRetryCreationAfterAReadTimeout(t *testing.T) {
 	}
 }
 
-// TestAPIRetriesIdempotentReadTimeout 对齐同一分支：幂等 GET 仍可重试超时。
+// TestAPIRetriesIdempotentReadTimeout verifies that idempotent GET requests still retry timeouts.
 func TestAPIRetriesIdempotentReadTimeout(t *testing.T) {
 	transport := &timeoutTransport{}
 	base, _ := url.Parse("http://example.invalid")

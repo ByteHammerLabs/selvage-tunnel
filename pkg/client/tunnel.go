@@ -31,13 +31,13 @@ const (
 	eventQueue      = 1024
 )
 
-// Routes 对齐上游 `type Routes = BTreeMap<String, Route>`。
+// Routes maps route names to routes.
 type Routes map[string]protocol.Route
 
-// EventKind 对齐上游 `Event` 的变体标签。
+// EventKind is the tag for an event variant.
 type EventKind string
 
-// 事件类型，取值与上游 serde kebab-case 一致。
+// Event types, using the kebab-case wire values.
 const (
 	EventConnecting         EventKind = "connecting"
 	EventConnected          EventKind = "connected"
@@ -49,7 +49,7 @@ const (
 	EventStopped            EventKind = "stopped"
 )
 
-// Event 对齐上游 `enum Event`；用 Kind + 可选字段表达各变体。
+// Event is a tunnel event; Kind plus optional fields represent each variant.
 type Event struct {
 	Kind    EventKind
 	Attempt uint32
@@ -64,7 +64,7 @@ type Event struct {
 	Expiry  string
 }
 
-// MarshalJSON 按变体输出与上游 serde 相同的字段集合。
+// MarshalJSON emits the same field set for each variant as the wire format.
 func (e Event) MarshalJSON() ([]byte, error) {
 	out := map[string]any{"type": e.Kind}
 	switch e.Kind {
@@ -100,10 +100,10 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// State 对齐上游 `enum State`。
+// State is a tunnel state.
 type State string
 
-// 状态取值，与上游 serde kebab-case 一致。
+// State values, using the kebab-case wire values.
 const (
 	StateWaitingRoutes State = "waiting-routes"
 	StateConnecting    State = "connecting"
@@ -112,7 +112,7 @@ const (
 	StateStopped       State = "stopped"
 )
 
-// Status 对齐上游 `struct Status`。
+// Status is a tunnel status snapshot.
 type Status struct {
 	State       State   `json:"state"`
 	Hostname    string  `json:"hostname"`
@@ -123,7 +123,7 @@ type Status struct {
 	ConnectedAt *uint64 `json:"connected_at"`
 }
 
-// Tunnel 对齐上游 `struct Tunnel`：运行中的一条 tunnel，一次一条 bridge 会话，失败后退避重连。
+// Tunnel is a running tunnel with one bridge session at a time; it reconnects with backoff after failures.
 type Tunnel struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -157,7 +157,7 @@ type Tunnel struct {
 	readyErr  error
 }
 
-// StartTunnel 对齐上游 `Tunnel::start`：校验 routes、建立本地 TLS acceptor、启动 supervisor 与续期。
+// startTunnel validates routes, creates the local TLS acceptor, and starts the supervisor and certificate renewal.
 func startTunnel(api *API, trust *Trust, proxies *ProxyConfig, identity *Identity, routes Routes, storage *Storage, profile string) (*Tunnel, error) {
 	if err := validateRoutes(routes); err != nil {
 		return nil, err
@@ -193,7 +193,7 @@ func startTunnel(api *API, trust *Trust, proxies *ProxyConfig, identity *Identit
 	return tunnel, nil
 }
 
-// SetRoutes 对齐上游 `set_routes`：只改 target 立即生效；增删名字会重新 attach。
+// SetRoutes changes targets immediately; adding or removing names re-attaches.
 func (t *Tunnel) SetRoutes(routes Routes) error {
 	if err := validateRoutes(routes); err != nil {
 		return err
@@ -208,10 +208,10 @@ func (t *Tunnel) SetRoutes(routes Routes) error {
 	return nil
 }
 
-// Subscribe 对齐上游 `subscribe`：返回事件通道；接收方过慢时事件被丢弃。
+// Subscribe returns an event channel; events are dropped if the receiver is too slow.
 func (t *Tunnel) Subscribe() <-chan Event { return t.events.subscribe() }
 
-// Status 返回当前状态快照。
+// Status returns the current status snapshot.
 func (t *Tunnel) Status() Status {
 	t.statusMu.RLock()
 	defer t.statusMu.RUnlock()
@@ -232,7 +232,7 @@ func (t *Tunnel) Status() Status {
 	return status
 }
 
-// Wait 对齐上游 `wait`：等待 tunnel 自己因致命错误停止；Close 之后返回 nil。
+// Wait waits for the tunnel to stop because of a fatal error; it returns nil after Close.
 func (t *Tunnel) Wait(ctx context.Context) error {
 	select {
 	case <-t.done:
@@ -244,8 +244,8 @@ func (t *Tunnel) Wait(ctx context.Context) error {
 	}
 }
 
-// Ready 对齐上游 `Tunnel::ready`：首次 attach 成功后返回 nil；若首次 attach
-// 前遇到致命错误则返回该错误；ctx 取消时返回 ctx.Err()。后续断开不改变结果。
+// Ready returns nil after the first successful attach. If a fatal error occurs before
+// the first attach, it returns that error; if ctx is canceled, it returns ctx.Err(). Later disconnects do not change the result.
 func (t *Tunnel) Ready(ctx context.Context) error {
 	select {
 	case <-t.readyDone:
@@ -257,7 +257,7 @@ func (t *Tunnel) Ready(ctx context.Context) error {
 	}
 }
 
-// markReady 记录首次 attach 的结果；多个 Ready 调用共享同一个结果。
+// markReady records the first attach result; all Ready calls share it.
 func (t *Tunnel) markReady(err error) {
 	t.readyOnce.Do(func() {
 		t.readyMu.Lock()
@@ -267,14 +267,14 @@ func (t *Tunnel) markReady(err error) {
 	})
 }
 
-// Close 对齐上游 `close`：幂等停止并等待 supervisor 退出。
+// Close stops the tunnel idempotently and waits for the supervisor to exit.
 func (t *Tunnel) Close() error {
 	t.cancel()
 	<-t.done
 	return nil
 }
 
-// supervise 对齐上游 `Supervisor::run`。
+// supervise runs the tunnel supervisor loop.
 func (t *Tunnel) supervise() {
 	var finalErr error
 	attempt := uint32(0)
@@ -373,7 +373,7 @@ type sessionEnd struct {
 	attached bool
 }
 
-// session 对齐上游 `Supervisor::session`。
+// session runs one bridge session for the given routes.
 func (t *Tunnel) session(routes Routes) sessionEnd {
 	names := routeNames(routes)
 	attachCtx, cancel := context.WithTimeout(t.ctx, protocol.ConnectTimeoutMS*time.Millisecond)
@@ -419,14 +419,14 @@ func fatalAttachError(err error) bool {
 	return isTLSVerificationError(err)
 }
 
-// attachedSession 对齐上游 `AttachedSession`。
+// attachedSession is the state returned by attach.
 type attachedSession struct {
 	session     string
 	heartbeat   time.Duration
 	idleTimeout time.Duration
 }
 
-// attach 对齐上游 `Supervisor::attach`。
+// attach opens a bridge WebSocket and performs the attach handshake.
 func (t *Tunnel) attach(ctx context.Context, names []string) (*websocket.Conn, attachedSession, error) {
 	target := t.api.ConnectURL(t.identity.ID)
 	if target.Scheme == "" {
@@ -453,8 +453,7 @@ func (t *Tunnel) attach(ctx context.Context, names []string) (*websocket.Conn, a
 		}
 		return nil, attachedSession{}, &BridgeError{Message: err.Error(), cause: err}
 	}
-	// 数据帧是 4 字节 connID + ≤32 KiB payload；coder/websocket 默认 32 KiB
-	// 会把最大帧误判为超限（D183 / T-073）。
+	// A data frame is a 4-byte connID followed by a payload of at most 32 KiB; coder/websocket defaults to 32 KiB.
 	socket.SetReadLimit(int64(protocol.ConnIDSize + protocol.MaxPayloadSize))
 	message, err := protocol.MarshalNoHTML(protocol.ClientMessage{
 		Type:      "attach",
@@ -523,7 +522,7 @@ type outboundFrame struct {
 	payload []byte
 }
 
-// sessionLoop 对齐上游会话循环。
+// sessionLoop processes messages for one bridge session.
 func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, routes Routes) sessionEnd {
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
@@ -683,7 +682,7 @@ func (t *Tunnel) sessionLoop(socket *websocket.Conn, attached attachedSession, r
 	}
 }
 
-// handleOpen 对齐上游 `ServerMessage::Open` 分支。
+// handleOpen handles a server open message.
 func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage, routes Routes, channels map[protocol.ConnID]*channel, control chan []byte, data chan outboundFrame, results chan channelResult) {
 	route, ok := protocol.RouteForSNI(message.SNI, t.identity.Hostname)
 	if !ok {
@@ -715,7 +714,7 @@ func (t *Tunnel) handleOpen(ctx context.Context, message *protocol.ServerMessage
 	go runChannel(channelCtx, results, message.Conn, route, target.Target, preamble, t.currentAcceptor(), inbound, data, control)
 }
 
-// stalled 对齐上游 `Supervisor::stalled`。
+// stalled resets a channel whose peer stopped reading.
 func (t *Tunnel) stalled(channels map[protocol.ConnID]*channel, conn protocol.ConnID, control chan []byte) {
 	item, exists := channels[conn]
 	if !exists {
@@ -729,7 +728,7 @@ func (t *Tunnel) stalled(channels map[protocol.ConnID]*channel, conn protocol.Co
 	t.emit(Event{Kind: EventConnectionClosed, Conn: conn, Route: item.route, Error: &text})
 }
 
-// runChannel 对齐上游 `run_channel`：本地 TLS 终止 + 目标 TCP + PROXY preamble。
+// runChannel runs one channel: local TLS termination, target TCP connection, and PROXY preamble.
 func runChannel(ctx context.Context, results chan channelResult, conn protocol.ConnID, route, target string, preamble []byte, tlsConfig *tls.Config, inbound chan inboundItem, data chan outboundFrame, control chan []byte) {
 	result := func(err error) {
 		select {
@@ -739,7 +738,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 	}
 	bridge, server := newDuplex()
 	defer func() { _ = bridge.Close() }()
-	// bridge 的 raw 写侧 = 公共 TLS 的加密输入；TLS server 从另一侧解密。
+	// The bridge raw write side is the encrypted input of public TLS; the TLS server decrypts from the other side.
 	go func() {
 		for {
 			select {
@@ -765,7 +764,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 	if err != nil {
 		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamConnectFailed})
 		_ = tlsConn.Close()
-		result(fmt.Errorf("upstream connect failed: %w", err))
+		result(fmt.Errorf("target connect failed: %w", err))
 		return
 	}
 	if tcp, ok := upstream.(*net.TCPConn); ok {
@@ -780,7 +779,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 			return
 		}
 	}
-	// TLS server -> raw bridge：把 TLS server 写出的加密字节帧化回 relay。
+	// TLS server -> raw bridge: frame the encrypted bytes written by the TLS server back to the relay.
 	sendDone := make(chan struct{})
 	go func() {
 		defer close(sendDone)
@@ -809,7 +808,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 	var readErr, writeErr error
 	var wait sync.WaitGroup
 	wait.Add(2)
-	// 公共 TLS 解出的明文 -> target；target EOF 时半关闭。
+	// Plaintext decrypted from public TLS -> target; half-close when target reaches EOF.
 	go func() {
 		defer wait.Done()
 		_, readErr = io.Copy(upstream, tlsConn)
@@ -817,7 +816,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 			_ = tcp.CloseWrite()
 		}
 	}()
-	// target -> 公共 TLS（加密后由上面的 goroutine 帧化）。
+	// target -> public TLS (encrypted output is framed by the goroutine above).
 	go func() {
 		defer wait.Done()
 		_, writeErr = io.Copy(tlsConn, upstream)
@@ -844,7 +843,7 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 	result(nil)
 }
 
-// deliver 对齐上游 `deliver`：队列满时最多等 5 秒。
+// deliver queues an item, waiting at most 5 seconds when the queue is full.
 func deliver(ctx context.Context, queue chan inboundItem, item inboundItem) bool {
 	select {
 	case queue <- item:
@@ -888,7 +887,7 @@ func sendControl(control chan []byte, message protocol.ClientMessage) {
 	}
 }
 
-// refreshCertificate 对齐上游 `refresh_certificate`。
+// refreshCertificate renews the tunnel certificate before expiry.
 func (t *Tunnel) refreshCertificate() {
 	identity := t.identity
 	first := true
@@ -1044,7 +1043,7 @@ func errorText(err error) string {
 	return err.Error()
 }
 
-// eventBus 是上游 `tokio::sync::broadcast` 的简化实现：慢订阅者丢事件。
+// eventBus is a simplified broadcast implementation: slow subscribers drop events.
 type eventBus struct {
 	mu          sync.Mutex
 	subscribers map[chan Event]struct{}
@@ -1092,7 +1091,7 @@ func (bus *eventBus) close() {
 	}
 }
 
-// duplexConn 是带半关闭的内存 net.Conn，用于本地 TLS 终止。
+// duplexConn is an in-memory net.Conn with half-close support, used for local TLS termination.
 type duplexConn struct {
 	reader *io.PipeReader
 	writer *io.PipeWriter

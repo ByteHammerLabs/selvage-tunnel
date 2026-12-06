@@ -25,8 +25,8 @@ func TestRenewalDue(t *testing.T) {
 	}
 }
 
-// TestConnectErrorsNameTheStatus 对齐上游 `connect_errors_name_the_status`：
-// bridge 握手返回 525 时按 Cloudflare 文案与状态码报错。
+// TestConnectErrorsNameTheStatus verifies that a bridge handshake returning 525
+// reports the Cloudflare message and status code.
 func TestConnectErrorsNameTheStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(525)

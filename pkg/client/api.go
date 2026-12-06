@@ -15,8 +15,7 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
-// Version 对齐上游 `CARGO_PKG_VERSION`（workspace 0.6.2），用于 User-Agent。
-// 产品品牌只改名字，不改版本；发布版本策略另行决定（ADR-014）。
+// Version is the client version used in the User-Agent.
 const Version = "0.6.2"
 
 // NoAPIError means the profile has no API endpoint configured. The message is
@@ -25,7 +24,7 @@ type NoAPIError struct{ Message string }
 
 func (e *NoAPIError) Error() string { return e.Message }
 
-// API 对齐上游 `struct Api`：API 基地址、HTTP client、代理与重试缩放。
+// API is an API base URL, HTTP client, proxy, and retry scaling.
 type API struct {
 	base       *url.URL
 	http       *http.Client
@@ -45,7 +44,7 @@ func (a *API) UserAgent() string {
 // BridgeSubprotocol returns the v1 bridge WebSocket subprotocol from config/brand.json.
 func (a *API) BridgeSubprotocol() string { return a.brand.Protocol.BridgeSubprotocol }
 
-// NewAPI 对齐上游 `Api::new`；httpClient 必须已配置信任根与代理。
+// NewAPI returns an API client; httpClient must already be configured with trust roots and a proxy.
 func NewAPI(base *url.URL, httpClient *http.Client) *API {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
@@ -53,10 +52,10 @@ func NewAPI(base *url.URL, httpClient *http.Client) *API {
 	return &API{base: base, http: httpClient, retryScale: 1, brand: protocol.DefaultBrand()}
 }
 
-// Base 返回 API 基地址。
+// Base returns the API base URL.
 func (a *API) Base() *url.URL { return a.base }
 
-// SetRetryScale 对齐上游 `api.retry_scale`：测试用大值压缩退避。
+// SetRetryScale scales retry backoff; tests use a large value to shorten waits.
 func (a *API) SetRetryScale(scale uint64) {
 	if scale == 0 {
 		scale = 1
@@ -64,7 +63,7 @@ func (a *API) SetRetryScale(scale uint64) {
 	a.retryScale = scale
 }
 
-// request 对齐上游 `Api::request`：拼 URL、User-Agent、bearer。
+// request builds a request with the URL, User-Agent, and bearer token.
 func (a *API) request(method, path, token string, body io.Reader) (*http.Request, error) {
 	if a.base == nil {
 		return nil, &NoAPIError{Message: a.brand.Render(a.brand.NoAPIError, Version)}
@@ -84,7 +83,7 @@ func (a *API) request(method, path, token string, body io.Reader) (*http.Request
 	return request, nil
 }
 
-// send 对齐上游 `Api::send`：成功即返回；可重试失败按指数退避重试，最后返回最后一次错误。
+// send sends a request and returns on success; retryable failures are retried with exponential backoff, and the last error is returned.
 func (a *API) send(ctx context.Context, repeat protocol.Repeat, build func() (*http.Request, error)) (*http.Response, error) {
 	attempt := uint32(0)
 	for {
@@ -131,8 +130,8 @@ func (a *API) send(ctx context.Context, repeat protocol.Repeat, build func() (*h
 	}
 }
 
-// retryableError 对齐上游 `retryable_error`：幂等请求可重试连接/超时/请求阶段；
-// 只发一次的请求只在连接建立前失败时重试。
+// retryableError reports whether a request can be retried: idempotent requests
+// may retry connection, timeout, and request-stage failures; one-shot requests retry only failures before the connection is established.
 func retryableError(err error, repeat protocol.Repeat) bool {
 	if isTLSVerificationError(err) {
 		return false
@@ -148,7 +147,7 @@ func retryableError(err error, repeat protocol.Repeat) bool {
 	return repeat == protocol.RepeatIdempotent
 }
 
-// errorResponse 对齐上游 `error_response`：优先 API error body，否则状态码文案。
+// errorResponse prefers an API error body and otherwise falls back to the status message.
 func errorResponse(response *http.Response) error {
 	defer func() { _ = response.Body.Close() }()
 	body, _ := io.ReadAll(response.Body)
@@ -161,7 +160,7 @@ func errorResponse(response *http.Response) error {
 	return &APIError{Status: response.StatusCode, Tag: tag, Message: message}
 }
 
-// Create 对齐上游 `Api::create`：POST /api/tunnel，空 JSON 对象。
+// Create creates a tunnel with POST /api/tunnel and an empty JSON object.
 func (a *API) Create(ctx context.Context) (*protocol.CreateTunnelResponse, error) {
 	response, err := a.send(ctx, protocol.RepeatOnce, func() (*http.Request, error) {
 		request, err := a.request(http.MethodPost, "/api/tunnel", "", strings.NewReader("{}"))
@@ -182,7 +181,7 @@ func (a *API) Create(ctx context.Context) (*protocol.CreateTunnelResponse, error
 	return &created, nil
 }
 
-// Get 对齐上游 `Api::get`：GET /api/tunnel/:id。
+// Get fetches a tunnel with GET /api/tunnel/:id.
 func (a *API) Get(ctx context.Context, token, id string) (*protocol.TunnelInfo, error) {
 	response, err := a.send(ctx, protocol.RepeatIdempotent, func() (*http.Request, error) {
 		return a.request(http.MethodGet, tunnelPath(id, ""), token, nil)
@@ -198,7 +197,7 @@ func (a *API) Get(ctx context.Context, token, id string) (*protocol.TunnelInfo, 
 	return &info, nil
 }
 
-// BindCertificate 对齐上游 `Api::bind_certificate`：POST /api/tunnel/:id/certificate。
+// BindCertificate binds a certificate with POST /api/tunnel/:id/certificate.
 func (a *API) BindCertificate(ctx context.Context, token, id, csr string) (*protocol.CertificateInfo, error) {
 	body, err := json.Marshal(protocol.BindCertificateRequest{CSR: csr})
 	if err != nil {
@@ -223,7 +222,7 @@ func (a *API) BindCertificate(ctx context.Context, token, id, csr string) (*prot
 	return &info, nil
 }
 
-// Certificate 对齐上游 `Api::certificate`：GET /api/tunnel/:id/certificate。
+// Certificate fetches a certificate with GET /api/tunnel/:id/certificate.
 func (a *API) Certificate(ctx context.Context, token, id string) (*protocol.CertificateInfo, error) {
 	response, err := a.send(ctx, protocol.RepeatIdempotent, func() (*http.Request, error) {
 		return a.request(http.MethodGet, tunnelPath(id, "/certificate"), token, nil)
@@ -239,7 +238,7 @@ func (a *API) Certificate(ctx context.Context, token, id string) (*protocol.Cert
 	return &info, nil
 }
 
-// Remove 对齐上游 `Api::remove`：DELETE /api/tunnel/:id。
+// Remove deletes a tunnel with DELETE /api/tunnel/:id.
 func (a *API) Remove(ctx context.Context, token, id string) error {
 	response, err := a.send(ctx, protocol.RepeatOnce, func() (*http.Request, error) {
 		return a.request(http.MethodDelete, tunnelPath(id, ""), token, nil)
@@ -251,7 +250,7 @@ func (a *API) Remove(ctx context.Context, token, id string) error {
 	return response.Body.Close()
 }
 
-// ConnectURL 对齐上游 `Api::connect_url`：/api/tunnel/:id/connect，https→wss、http→ws。
+// ConnectURL returns /api/tunnel/:id/connect, mapping https to wss and http to ws.
 func (a *API) ConnectURL(id string) *url.URL {
 	if a == nil || a.base == nil {
 		return &url.URL{}
@@ -268,7 +267,7 @@ func (a *API) ConnectURL(id string) *url.URL {
 	return &target
 }
 
-// tunnelPath 对齐上游 `tunnel_path`。
+// tunnelPath builds the API path for a tunnel.
 func tunnelPath(id, suffix string) string {
 	return "/api/tunnel/" + id + suffix
 }
