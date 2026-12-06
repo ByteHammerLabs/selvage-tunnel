@@ -108,6 +108,17 @@ func checkSAS(t *testing.T, host, join *peerclient.Session) {
 
 func exchange(t *testing.T, host, join *peerclient.Session) {
 	t.Helper()
+	hostOutput, joinOutput := exchangeBytes(t, host, join, []byte("from-host"), []byte("from-join"))
+	if !bytes.Equal(hostOutput, []byte("from-join")) {
+		t.Fatalf("host output = %q", hostOutput)
+	}
+	if !bytes.Equal(joinOutput, []byte("from-host")) {
+		t.Fatalf("join output = %q", joinOutput)
+	}
+}
+
+func exchangeBytes(t *testing.T, host, join *peerclient.Session, hostPayload, joinPayload []byte) ([]byte, []byte) {
+	t.Helper()
 	hostInReader, hostInWriter := io.Pipe()
 	joinInReader, joinInWriter := io.Pipe()
 	hostOut := &bytes.Buffer{}
@@ -116,10 +127,10 @@ func exchange(t *testing.T, host, join *peerclient.Session) {
 	joinErr := make(chan error, 1)
 	go func() { hostErr <- peerclient.Pump(host, hostInReader, hostOut) }()
 	go func() { joinErr <- peerclient.Pump(join, joinInReader, joinOut) }()
-	if _, err := io.WriteString(hostInWriter, "from-host"); err != nil {
+	if _, err := hostInWriter.Write(hostPayload); err != nil {
 		t.Fatalf("host write: %v", err)
 	}
-	if _, err := io.WriteString(joinInWriter, "from-join"); err != nil {
+	if _, err := joinInWriter.Write(joinPayload); err != nil {
 		t.Fatalf("join write: %v", err)
 	}
 	_ = hostInWriter.Close()
@@ -136,12 +147,7 @@ func exchange(t *testing.T, host, join *peerclient.Session) {
 	}
 	wait("host", hostErr)
 	wait("join", joinErr)
-	if hostOut.String() != "from-join" {
-		t.Fatalf("host output = %q", hostOut.String())
-	}
-	if joinOut.String() != "from-host" {
-		t.Fatalf("join output = %q", joinOut.String())
-	}
+	return append([]byte(nil), hostOut.Bytes()...), append([]byte(nil), joinOut.Bytes()...)
 }
 
 func TestPeerStdioDirect(t *testing.T) {
@@ -178,6 +184,33 @@ func TestPeerStdioPrivateMode(t *testing.T) {
 	}
 	checkSAS(t, host, join)
 	exchange(t, host, join)
+}
+
+func TestPeerStdioPrivateModeLarge(t *testing.T) {
+	_, apiClient := newPeerServer(t)
+	code, err := peerclient.NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	host, join := pairWithConfig(t, code, peerclient.Config{
+		Client:       apiClient,
+		PrivateMode:  true,
+		DirectBudget: 10 * time.Second,
+	})
+	if host.Direct() || join.Direct() {
+		t.Fatalf("private mode path: host=%v join=%v", host.Direct(), join.Direct())
+	}
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 65536)
+	if len(payload) != 1<<20 {
+		t.Fatalf("payload length = %d", len(payload))
+	}
+	hostOut, joinOut := exchangeBytes(t, host, join, payload, payload)
+	if !bytes.Equal(hostOut, payload) {
+		t.Fatalf("host received %d bytes, want %d", len(hostOut), len(payload))
+	}
+	if !bytes.Equal(joinOut, payload) {
+		t.Fatalf("join received %d bytes, want %d", len(joinOut), len(payload))
+	}
 }
 
 func TestPeerInvalidCode(t *testing.T) {
