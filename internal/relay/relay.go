@@ -13,6 +13,7 @@ import (
 	"errors"
 	"log/slog"
 	stdnet "net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -69,19 +70,27 @@ type Origin struct {
 	Cluster Cluster
 }
 
+// ProxyTrust decides whether the real TCP peer may supply a PROXY header.
+type ProxyTrust interface {
+	Contains(netip.Addr) bool
+}
+
 // Accept reads the optional PROXY header and ClientHello.
-func Accept(conn stdnet.Conn, peer stdnet.Addr, useProxyProtocol bool) (Accepted, error) {
-	return AcceptWith(conn, peer, useProxyProtocol, make([]byte, 0, 4096))
+func Accept(conn stdnet.Conn, peer stdnet.Addr, useProxyProtocol bool, trusted ProxyTrust) (Accepted, error) {
+	return AcceptWith(conn, peer, useProxyProtocol, trusted, make([]byte, 0, 4096))
 }
 
 // AcceptWith is Accept with a buffer of bytes that have already been read.
-func AcceptWith(conn stdnet.Conn, peer stdnet.Addr, useProxyProtocol bool, buffer []byte) (Accepted, error) {
+func AcceptWith(conn stdnet.Conn, peer stdnet.Addr, useProxyProtocol bool, trusted ProxyTrust, buffer []byte) (Accepted, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(ClientHelloTimeout)); err != nil {
 		return Accepted{}, err
 	}
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	start := 0
 	if useProxyProtocol {
+		if !trustedProxyPeer(peer, trusted) {
+			return Accepted{}, errors.New("PROXY protocol connection from an untrusted peer")
+		}
 	proxy:
 		for {
 			switch header := proxy_protocol.Parse(buffer); header.Kind {
@@ -133,6 +142,25 @@ func AcceptWith(conn stdnet.Conn, peer stdnet.Addr, useProxyProtocol bool, buffe
 				return Accepted{}, errors.New("Connection closed before ClientHello")
 			}
 		}
+	}
+}
+
+func trustedProxyPeer(peer stdnet.Addr, trusted ProxyTrust) bool {
+	if trusted == nil {
+		return false
+	}
+	ip, ok := peerAddress(peer)
+	return ok && trusted.Contains(ip)
+}
+
+func peerAddress(peer stdnet.Addr) (netip.Addr, bool) {
+	switch value := peer.(type) {
+	case *stdnet.TCPAddr:
+		return value.AddrPort().Addr(), true
+	case *stdnet.UDPAddr:
+		return value.AddrPort().Addr(), true
+	default:
+		return netip.Addr{}, false
 	}
 }
 

@@ -123,7 +123,7 @@ func (c *Cluster) internalConnection(
 		return fmt.Errorf("forwarded visitor address: %w", err)
 	}
 	rest := buffer[lineEnd+1:]
-	accepted, err := relay.AcceptWith(stream, stdnet.TCPAddrFromAddrPort(visitorAddress), false, rest)
+	accepted, err := relay.AcceptWith(stream, stdnet.TCPAddrFromAddrPort(visitorAddress), false, nil, rest)
 	if err != nil {
 		return err
 	}

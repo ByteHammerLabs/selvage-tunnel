@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -89,7 +90,7 @@ func TestAcceptReadsHelloBehindProxyHeader(t *testing.T) {
 		_, _ = visitor.Write(hello)
 	}()
 	peer := &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 4433}
-	accepted, err := Accept(server, peer, true)
+	accepted, err := Accept(server, peer, true, trustAll{})
 	if err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -101,6 +102,23 @@ func TestAcceptReadsHelloBehindProxyHeader(t *testing.T) {
 	}
 	if !bytes.Equal(accepted.Initial, hello) {
 		t.Fatalf("initial = %d bytes; want the ClientHello alone", len(accepted.Initial))
+	}
+}
+
+type trustAll struct{}
+
+func (trustAll) Contains(netip.Addr) bool { return true }
+
+type trustNone struct{}
+
+func (trustNone) Contains(netip.Addr) bool { return false }
+
+func TestAcceptRejectsProxyHeaderFromUntrustedPeer(t *testing.T) {
+	peer := &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 4433}
+	header := []byte("PROXY TCP4 192.0.2.1 198.51.100.2 51234 443\r\n")
+	_, err := AcceptWith(timeoutConn{}, peer, true, trustNone{}, header)
+	if err == nil || err.Error() != "PROXY protocol connection from an untrusted peer" {
+		t.Fatalf("err = %v; want untrusted peer", err)
 	}
 }
 
@@ -116,7 +134,7 @@ func (timeoutConn) SetReadDeadline(time.Time) error  { return nil }
 func (timeoutConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestAcceptTimesOutWithoutHello(t *testing.T) {
-	_, err := Accept(timeoutConn{}, &net.TCPAddr{}, false)
+	_, err := Accept(timeoutConn{}, &net.TCPAddr{}, false, nil)
 	if err == nil || err.Error() != "ClientHello timeout" {
 		t.Fatalf("err = %v; want ClientHello timeout", err)
 	}
@@ -126,14 +144,14 @@ func TestAcceptRejectsOversizedHello(t *testing.T) {
 	buffer := make([]byte, sni.ClientHelloLimit)
 	buffer[0], buffer[1], buffer[2] = 0x16, 3, 1
 	buffer[3], buffer[4] = 0xff, 0xff
-	_, err := AcceptWith(timeoutConn{}, &net.TCPAddr{}, false, buffer)
+	_, err := AcceptWith(timeoutConn{}, &net.TCPAddr{}, false, nil, buffer)
 	if err == nil || err.Error() != "ClientHello exceeded inspection limit" {
 		t.Fatalf("err = %v; want inspection limit", err)
 	}
 }
 
 func TestAcceptRejectsInvalidProxyHeader(t *testing.T) {
-	_, err := AcceptWith(timeoutConn{}, &net.TCPAddr{}, true, []byte{0x16, 3, 1})
+	_, err := AcceptWith(timeoutConn{}, &net.TCPAddr{}, true, trustAll{}, []byte{0x16, 3, 1})
 	if err == nil || err.Error() != "invalid PROXY protocol header" {
 		t.Fatalf("err = %v; want invalid PROXY protocol header", err)
 	}
