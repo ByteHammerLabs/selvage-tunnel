@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,9 +97,14 @@ type Paths struct {
 // controlPaths returns the control paths for a profile.
 func controlPaths(profile string) Paths {
 	runtime := client.RuntimeDir()
+	socket := filepath.Join(runtime, profile+".sock")
+	if len(socket) > 100 {
+		sum := sha256.Sum256([]byte(profile))
+		socket = filepath.Join(runtime, "sock-"+hex.EncodeToString(sum[:8])+".sock")
+	}
 	state := filepath.Join(client.StateDir(), profile)
 	return Paths{
-		Socket:    filepath.Join(runtime, profile+".sock"),
+		Socket:    socket,
 		Lock:      filepath.Join(runtime, profile+".lock"),
 		Log:       filepath.Join(state, "daemon.log"),
 		LastError: filepath.Join(state, "last-error.json"),

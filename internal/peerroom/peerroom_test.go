@@ -512,6 +512,24 @@ func TestJoinAndPairTimeouts(t *testing.T) {
 	})
 }
 
+func TestPerIPConnectionLimit(t *testing.T) {
+	_, server := newTestServer(t, peerroom.Config{MaxConnectionsPerIP: 1})
+	code, err := peerproto.NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	first := mustDialV2(t, server, code)
+	second := mustDialV2(t, server, code)
+	value := readJSON[peerproto.PeerError](t, second)
+	if value.Code != peerproto.CodeTooManyConnections {
+		t.Fatalf("peer error = %+v", value)
+	}
+	if status := readClose(t, second); status != websocket.StatusTryAgainLater {
+		t.Fatalf("close status = %d, want %d", status, websocket.StatusTryAgainLater)
+	}
+	_ = first.Close(websocket.StatusNormalClosure, "")
+}
+
 func TestRoomLimitAndManagerClose(t *testing.T) {
 	manager, server := newTestServer(t, peerroom.Config{MaxRooms: 1})
 	codeA, _ := peerproto.NewCode()

@@ -229,3 +229,9 @@ func TestAnExplicitNameIsValidatedAndUsed(t *testing.T) {
 		t.Fatal("invalid target accepted")
 	}
 }
+
+func TestRejectsUnknownTopLevelKeys(t *testing.T) {
+	if _, err := parseConfig("other = 1\n[routes]\n"); err == nil || !strings.Contains(err.Error(), `unknown top-level key "other"`) {
+		t.Fatalf("error = %v", err)
+	}
+}

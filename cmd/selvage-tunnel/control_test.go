@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +44,18 @@ func TestRefusesRuntimeDirsOtherUsersControl(t *testing.T) {
 	}
 	if err := checkRuntimeDir(link, uid); err == nil {
 		t.Fatal("accepted a symlink")
+	}
+}
+
+func TestControlSocketShortensLongPaths(t *testing.T) {
+	runtime := filepath.Join(t.TempDir(), strings.Repeat("x", 50))
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	profile := strings.Repeat("a", 63)
+	paths := controlPaths(profile)
+	if len(paths.Socket) > 100 {
+		t.Fatalf("socket path length = %d: %s", len(paths.Socket), paths.Socket)
+	}
+	if !strings.HasPrefix(filepath.Base(paths.Socket), "sock-") {
+		t.Fatalf("socket name = %q, want a hashed name", filepath.Base(paths.Socket))
 	}
 }

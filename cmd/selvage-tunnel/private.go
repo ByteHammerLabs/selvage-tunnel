@@ -19,20 +19,37 @@ func createPrivateDir(dir string) error {
 }
 
 // writePrivate overwrites a file with mode 0600.
+// writePrivate writes a private file atomically: temp file, fsync, rename.
 func writePrivate(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	file, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
+	name := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = file.Close()
+			_ = os.Remove(name)
+		}
+	}()
 	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
 		return err
 	}
 	if _, err := file.Write(content); err != nil {
-		_ = file.Close()
 		return err
 	}
-	return file.Close()
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // openPrivateAppend opens a file for append with mode 0600.
