@@ -175,6 +175,8 @@ func TestRelayPoolTarget(t *testing.T) {
 		{name: "remote http", value: "http://relay.example.com", wantErr: true},
 		{name: "bad scheme", value: "ftp://relay.example.com", wantErr: true},
 		{name: "no host", value: "wss://", wantErr: true},
+		{name: "userinfo only", value: "wss://@", wantErr: true},
+		{name: "userinfo", value: "wss://user:secret@relay.example.com", wantErr: true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

@@ -30,6 +30,7 @@ func FuzzRelayPoolTarget(f *testing.F) {
 	f.Add("/mirror")
 	f.Add("wss://relay.example.com")
 	f.Add("http://127.0.0.1:8080")
+	f.Add("wss://@")
 	f.Fuzz(func(t *testing.T, value string) {
 		target, err := relayPoolTarget(base, value, "/api/peer/x/relay")
 		if err != nil {
