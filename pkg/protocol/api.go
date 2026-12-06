@@ -52,7 +52,8 @@ func (s *TunnelState) UnmarshalJSON(data []byte) error {
 }
 
 // UnmarshalJSON enforces required fields: id, hostname, and state must be present
-// and non-null; certificateId may be omitted or null.
+// and non-null; certificateID (Go server / worker contract) or certificateId
+// (upstream v1) may be omitted or null. certificateID wins when both exist.
 func (t *TunnelInfo) UnmarshalJSON(data []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -70,12 +71,19 @@ func (t *TunnelInfo) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var certificateID *string
-	if value, ok := raw["certificateId"]; ok && !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-		var decoded string
-		if err := json.Unmarshal(value, &decoded); err != nil {
-			return fmt.Errorf("invalid field %q: %w", "certificateId", err)
+	for _, key := range []string{"certificateID", "certificateId"} {
+		value, ok := raw[key]
+		if !ok {
+			continue
 		}
-		certificateID = &decoded
+		if !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			var decoded string
+			if err := json.Unmarshal(value, &decoded); err != nil {
+				return fmt.Errorf("invalid field %q: %w", key, err)
+			}
+			certificateID = &decoded
+		}
+		break
 	}
 	t.ID, t.Hostname, t.State, t.CertificateID = id, hostname, state, certificateID
 	return nil

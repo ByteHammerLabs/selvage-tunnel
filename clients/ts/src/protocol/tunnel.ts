@@ -3,12 +3,18 @@ import { z } from "zod";
 export const tunnelStateSchema = z.enum(["offline", "online"]);
 export type TunnelState = z.infer<typeof tunnelStateSchema>;
 
-export const tunnelInfoSchema = z.object({
-  id: z.string(),
-  hostname: z.string(),
-  state: tunnelStateSchema,
-  certificateId: z.string().optional(),
-});
+export const tunnelInfoSchema = z
+  .object({
+    id: z.string(),
+    hostname: z.string(),
+    state: tunnelStateSchema,
+    certificateId: z.string().optional(),
+    certificateID: z.string().optional(),
+  })
+  .transform(({ certificateId, certificateID, ...rest }) => ({
+    ...rest,
+    certificateId: certificateID ?? certificateId,
+  }));
 export type TunnelInfo = z.infer<typeof tunnelInfoSchema>;
 
 export const createTunnelRequestSchema = z.object({

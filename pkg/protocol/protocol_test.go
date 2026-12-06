@@ -165,3 +165,33 @@ func TestControlEncodeMatchesSerdeFieldOrder(t *testing.T) {
 		t.Fatalf("reset = %s, want %s", encoded, want)
 	}
 }
+
+func TestTunnelInfoAcceptsCertificateIDSpellings(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want *string
+	}{
+		{"server spelling", `{"id":"t","hostname":"h","state":"online","certificateID":"new"}`, ptr("new")},
+		{"upstream spelling", `{"id":"t","hostname":"h","state":"online","certificateId":"old"}`, ptr("old")},
+		{"server wins", `{"id":"t","hostname":"h","state":"online","certificateId":"old","certificateID":"new"}`, ptr("new")},
+		{"server null wins", `{"id":"t","hostname":"h","state":"online","certificateId":"old","certificateID":null}`, nil},
+		{"omitted", `{"id":"t","hostname":"h","state":"online"}`, nil},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var info TunnelInfo
+			if err := json.Unmarshal([]byte(testCase.body), &info); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			switch {
+			case testCase.want == nil && info.CertificateID != nil:
+				t.Fatalf("certificate ID = %q, want nil", *info.CertificateID)
+			case testCase.want != nil && (info.CertificateID == nil || *info.CertificateID != *testCase.want):
+				t.Fatalf("certificate ID = %v, want %q", info.CertificateID, *testCase.want)
+			}
+		})
+	}
+}
+
+func ptr(value string) *string { return &value }

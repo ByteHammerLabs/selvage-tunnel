@@ -36,6 +36,16 @@ describe("API bodies", () => {
     for (const name of ["get", "get after bind"]) {
       expect(tunnelInfoSchema.safeParse(body(name)).success, name).toBe(true);
     }
+    const bound = tunnelInfoSchema.parse(body("get after bind"));
+    expect(bound.certificateId).toBe("cert_*");
+    const both = tunnelInfoSchema.parse({
+      id: "t",
+      hostname: "h",
+      state: "online",
+      certificateId: "old",
+      certificateID: "new",
+    });
+    expect(both.certificateId).toBe("new");
     expect(tunnelStateSchema.safeParse("offline").success).toBe(true);
     expect(tunnelStateSchema.safeParse("online").success).toBe(true);
     expect(tunnelStateSchema.safeParse("bogus").success).toBe(false);
