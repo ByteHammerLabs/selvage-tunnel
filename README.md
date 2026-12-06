@@ -166,7 +166,9 @@ without it they skip explicitly.
   `--code-file <path>` keeps the room code out of argv/stderr.
 - Blind Peer P0 is complete: v3 one-time pairing, Ed25519 identity/TOFU/QR/SAS,
   metadata log redaction, relay-only privacy, P2P v1 removal, direct QUIC
-  identity/ALPN regression coverage, and `--code-file` are implemented. Use
+  identity/ALPN regression coverage, and `--code-file` are implemented. Direct
+  QUIC also locks Go 1.26's hybrid post-quantum key exchange
+  (`X25519MLKEM768`/`SecP256r1MLKEM768`; key exchange only). Use
   `peer identity`, `peer trust`, `peer verify`, `--expect-identity`, and
   `--code-file` to inspect/pin a peer or keep the room code out of argv.
 
