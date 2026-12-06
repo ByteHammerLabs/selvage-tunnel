@@ -53,6 +53,7 @@ type fakeStore struct {
 	counts    store.Counts
 	countsErr error
 	rows      []store.ExportRow
+	exportErr error
 	outcomes  []store.ImportOutcome
 	imports   []record.StoredTunnel
 	alarms    []*uint64
@@ -67,6 +68,9 @@ func (f *fakeStore) Counts(context.Context) (store.Counts, error) {
 }
 
 func (f *fakeStore) ExportPage(_ context.Context, _ *string, _ int) ([]store.ExportRow, error) {
+	if f.exportErr != nil {
+		return nil, f.exportErr
+	}
 	rows := f.rows
 	f.rows = nil
 	return rows, nil
@@ -96,6 +100,9 @@ func testAdmin(t *testing.T, fake *fakeStore, cluster *ClusterInfo) (TokenAdmin,
 
 func drain(t *testing.T, stream api.StreamBody) []byte {
 	t.Helper()
+	if closer, ok := stream.(interface{ Close() error }); ok {
+		defer func() { _ = closer.Close() }()
+	}
 	var data []byte
 	for {
 		chunk, err := stream.Next()
@@ -335,3 +342,18 @@ func TestStatsStoreFailureIsInternalError(t *testing.T) {
 }
 
 func uint64Pointer(value uint64) *uint64 { return &value }
+
+func TestExportFailureReturns500BeforeBody(t *testing.T) {
+	fake := &fakeStore{exportErr: errors.New("export failed")}
+	admin, app := testAdmin(t, fake, nil)
+	response := admin.Handle(context.Background(), app, "export", nil)
+	if response.Status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", response.Status)
+	}
+	if response.Stream != nil {
+		t.Fatal("failed export must not stream a partial body")
+	}
+	if !strings.Contains(string(response.Body), "export failed") {
+		t.Fatalf("body = %q", response.Body)
+	}
+}

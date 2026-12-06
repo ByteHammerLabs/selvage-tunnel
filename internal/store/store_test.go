@@ -214,3 +214,12 @@ func TestCountsTimeoutIsLongerThanQueryTimeout(t *testing.T) {
 		t.Fatalf("CountsTimeout = %v, want > QueryTimeout %v", CountsTimeout, QueryTimeout)
 	}
 }
+
+func TestDatabaseURLRejectsNonSocketHost(t *testing.T) {
+	if _, err := ConnectOptions("postgres://u:p@db.example.com/db?host=evil.example"); err == nil {
+		t.Fatal("a remote host= value was accepted")
+	}
+	if _, err := ConnectOptions("postgres://u:p@localhost/db?host=/var/run/postgresql"); err != nil {
+		t.Fatalf("absolute socket path: %v", err)
+	}
+}
