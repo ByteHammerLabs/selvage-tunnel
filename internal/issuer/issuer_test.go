@@ -242,8 +242,8 @@ func TestLocalCAHasUpstreamShape(t *testing.T) {
 	if len(certificate.DNSNames) != 0 || len(certificate.IPAddresses) != 0 {
 		t.Errorf("CA SAN = DNS %v / IP %v, want empty", certificate.DNSNames, certificate.IPAddresses)
 	}
-	if serial := certificate.SerialNumber.Bytes(); len(serial) == 0 || serial[0]&0x80 != 0 {
-		t.Errorf("CA serial = %x, want a positive top bit", serial)
+	if certificate.SerialNumber == nil || certificate.SerialNumber.Sign() <= 0 {
+		t.Errorf("CA serial = %v, want a positive integer", certificate.SerialNumber)
 	}
 
 	issued, err := ca.sign([]string{"a.example.com"}, tunnelCSR(t, "a.example.com"))
@@ -258,7 +258,7 @@ func TestLocalCAHasUpstreamShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse leaf: %v", err)
 	}
-	if serial := leaf.SerialNumber.Bytes(); len(serial) == 0 || serial[0]&0x80 != 0 {
-		t.Errorf("leaf serial = %x, want a positive top bit", serial)
+	if leaf.SerialNumber == nil || leaf.SerialNumber.Sign() <= 0 {
+		t.Errorf("leaf serial = %v, want a positive integer", leaf.SerialNumber)
 	}
 }

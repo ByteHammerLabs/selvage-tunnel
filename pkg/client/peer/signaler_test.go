@@ -305,3 +305,100 @@ func TestRelayPoolAllFailWithoutToken(t *testing.T) {
 		t.Fatalf("error = %v, want the fallback candidate", err)
 	}
 }
+
+func TestRelayPoolTargetsKeepsAPIBasePath(t *testing.T) {
+	base, err := url.Parse("https://api.example.com/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, configErrs := relayPoolTargets(base, "/api/peer/x/relay", []string{"https://relay.example.com/edge"})
+	if len(configErrs) != 0 {
+		t.Fatalf("config errors: %v", configErrs)
+	}
+	want := []string{
+		"wss://api.example.com/prefix/api/peer/x/relay",
+		"wss://relay.example.com/edge/api/peer/x/relay",
+	}
+	if len(targets) != len(want) || targets[0] != want[0] || targets[1] != want[1] {
+		t.Fatalf("targets = %q, want %q", targets, want)
+	}
+}
+
+func TestPeerSignalingUsesAPIBasePath(t *testing.T) {
+	brand := protocol.DefaultBrand()
+	pathSeen := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		pathSeen <- request.URL.Path
+		if request.URL.Path != "/prefix/api/peer/room/connect" {
+			http.NotFound(writer, request)
+			return
+		}
+		conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{
+			Subprotocols: []string{brand.Protocol.P2PSubprotocolV2},
+		})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+		defer cancel()
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		joined, _ := json.Marshal(peerproto.Joined{Type: peerproto.TypeJoined, Peer: "peer", Role: peerproto.RoleCreator, Transports: []string{}})
+		relay, _ := json.Marshal(peerproto.Relay{Type: peerproto.TypeRelay, Endpoint: "/api/peer/room/relay", Token: "token"})
+		_ = conn.Write(ctx, websocket.MessageText, joined)
+		_ = conn.Write(ctx, websocket.MessageText, relay)
+		_, _, _ = conn.Read(ctx)
+	}))
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL + "/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiClient := client.NewClient(client.ClientOptions{API: base, Storage: client.NewStorage(t.TempDir()), Brand: &brand})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	signaler, err := dialSignaler(ctx, apiClient, "room", "code", true, nil, p2p.VersionV2, false, nil)
+	if err != nil {
+		t.Fatalf("dialSignaler: %v", err)
+	}
+	signaler.Close()
+	select {
+	case path := <-pathSeen:
+		if path != "/prefix/api/peer/room/connect" {
+			t.Fatalf("signaling path = %q", path)
+		}
+	default:
+		t.Fatal("signaling server was not reached")
+	}
+}
+
+func TestRelayPoolDoesNotLeakURL(t *testing.T) {
+	control := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(control.Close)
+	base, err := url.Parse(control.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaler := &signaler{
+		base:          base,
+		httpClient:    control.Client(),
+		wire:          protocol.DefaultBrand().Protocol,
+		version:       p2p.VersionV2,
+		relayEndpoint: "/api/peer/room/relay",
+		relayToken:    "secret-token",
+		relayURLs:     []string{"wss://user:super-secret@relay.example.com/%zz"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = signaler.dialRelay(ctx)
+	if err == nil {
+		t.Fatal("malformed relay URL was accepted")
+	}
+	for _, secret := range []string{"super-secret", "user:"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaks %q: %v", secret, err)
+		}
+	}
+}
