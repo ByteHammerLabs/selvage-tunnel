@@ -134,3 +134,25 @@ func TestSharedBrandConfigCoversTSSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestBrandRejectsInvalidURLDomainAndStorageDir(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Brand)
+	}{
+		{name: "bad API scheme", mutate: func(brand *Brand) { brand.DefaultAPI = "ftp://example.com" }},
+		{name: "API with query", mutate: func(brand *Brand) { brand.DefaultAPI = "https://example.com?x=1" }},
+		{name: "domain with slash", mutate: func(brand *Brand) { brand.Domain = "example.com/path" }},
+		{name: "domain label", mutate: func(brand *Brand) { brand.Domain = "_example.com" }},
+		{name: "storage path", mutate: func(brand *Brand) { brand.StorageDir = "a/b" }},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			brand := DefaultBrand()
+			testCase.mutate(&brand)
+			if err := brand.validate(); err == nil {
+				t.Fatal("invalid brand was accepted")
+			}
+		})
+	}
+}

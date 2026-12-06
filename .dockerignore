@@ -10,3 +10,9 @@ spec
 *.log
 .env
 deploy/server.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
