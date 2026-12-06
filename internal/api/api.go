@@ -824,6 +824,24 @@ func (a *App) upgrade(w http.ResponseWriter, id string, r *http.Request) *Respon
 		return TextResponse(http.StatusBadRequest, "Missing Sec-WebSocket-Key")
 	}
 	accept := DeriveAcceptKey([]byte(keys[0]))
+	// Upstream clients put the token in the attach frame; if a client also
+	// sends it as HTTP bearer, reject bad credentials before hijacking.
+	if token := bearer(r.Header); token != "" {
+		authorized, err := a.Service.AuthorizeBridge(r.Context(), id, token)
+		if err != nil {
+			return unavailable(err)
+		}
+		if !authorized {
+			return unauthorized()
+		}
+	}
+	pending, err := a.Service.PendingBridges(r.Context(), id)
+	if err != nil {
+		return unavailable(err)
+	}
+	if pending >= service.MaxPendingBridges {
+		return TextResponse(http.StatusTooManyRequests, "Too many pending bridge connections")
+	}
 	if a.Bridge == nil {
 		return unavailable(errors.New("bridge is not available"))
 	}

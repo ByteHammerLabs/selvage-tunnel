@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,12 @@ const (
 	// AttachError means attach was rejected.
 	AttachError
 )
+
+// MaxPendingBridges bounds unauthenticated bridge upgrades per tunnel.
+const MaxPendingBridges = 32
+
+// ErrTooManyPendingBridges means the per-tunnel pending bridge limit was reached.
+var ErrTooManyPendingBridges = errors.New("too many pending bridge connections")
 
 // AttachFollowup is what attach read and bookkeeping needs.
 // AlarmKnown false means this attach did not read the alarm (single-machine path), so bookkeeping reads it on demand.
@@ -104,6 +111,39 @@ func (s *Service) Exists(ctx context.Context, id string) (bool, error) {
 	return state.Record() != nil, nil
 }
 
+// PendingBridges returns how many registered bridges for id have not attached or detached.
+func (s *Service) PendingBridges(ctx context.Context, id string) (int, error) {
+	entry := s.Entry(id)
+	state, err := s.LockRoutable(ctx, entry)
+	if err != nil {
+		return 0, err
+	}
+	defer entry.Unlock()
+	pending := 0
+	for _, bridge := range state.bridges {
+		snapshot := bridge.Snapshot()
+		if !snapshot.Attached && !snapshot.Detached {
+			pending++
+		}
+	}
+	return pending, nil
+}
+
+// AuthorizeBridge verifies an optional HTTP bearer token before the upgrade.
+func (s *Service) AuthorizeBridge(ctx context.Context, id string, token string) (bool, error) {
+	entry := s.Entry(id)
+	state, err := s.LockRoutable(ctx, entry)
+	if err != nil {
+		return false, err
+	}
+	defer entry.Unlock()
+	rec := state.Record()
+	if rec == nil {
+		return false, nil
+	}
+	return crypto.TokenMatches(token, rec.TokenHash), nil
+}
+
 // RegisterBridge registers a bridge that is not attached yet.
 func (s *Service) RegisterBridge(
 	ctx context.Context,
@@ -119,6 +159,16 @@ func (s *Service) RegisterBridge(
 	defer entry.Unlock()
 	if state.Record() == nil {
 		return nil, nil
+	}
+	pending := 0
+	for _, existing := range state.bridges {
+		snapshot := existing.Snapshot()
+		if !snapshot.Attached && !snapshot.Detached {
+			pending++
+		}
+	}
+	if pending >= MaxPendingBridges {
+		return nil, ErrTooManyPendingBridges
 	}
 	// Done uses the cancellation signal channel directly: Go's context needs no extra goroutine forwarding,
 	// which would leave one resident goroutine per bridge until the session is canceled.
