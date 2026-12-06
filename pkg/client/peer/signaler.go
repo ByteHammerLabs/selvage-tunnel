@@ -49,6 +49,8 @@ var errNoDirectTransport = errors.New("peer: no common direct transport")
 type signaler struct {
 	conn          *websocket.Conn
 	httpClient    *http.Client
+	relayPlain    *http.Client
+	relaySecure   *http.Client
 	base          *url.URL
 	wire          protocol.Protocol
 	role          string
@@ -82,7 +84,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 	if version == p2p.VersionV3 {
 		subprotocols = []string{protocolConfig.P2PSubprotocolV3}
 	}
-	target, secure := websocketTarget(base, "/api/peer/"+roomID+"/connect", nil)
+	target, secure := websocketTarget(base, "/api/peer/"+url.PathEscape(roomID)+"/connect", nil)
 	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
 		HTTPClient:   apiClient.WebSocketHTTPClient(secure),
 		Subprotocols: subprotocols,
@@ -104,17 +106,19 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		role = peerproto.RoleCreator
 	}
 	signaler := &signaler{
-		conn:       conn,
-		httpClient: apiClient.WebSocketHTTPClient(secure),
-		base:       base,
-		wire:       apiClient.Brand().Protocol,
-		role:       role,
-		version:    version,
-		relayURLs:  append([]string(nil), relayURLs...),
-		signalKey:  signalKeyFor(version, code, roomID),
-		exchangeCh: make(chan p2p.Offer, 1),
-		readyCh:    make(chan struct{}, 1),
-		pathCh:     make(chan pathMessage, 8),
+		conn:        conn,
+		httpClient:  apiClient.WebSocketHTTPClient(secure),
+		relayPlain:  apiClient.WebSocketHTTPClient(false),
+		relaySecure: apiClient.WebSocketHTTPClient(true),
+		base:        base,
+		wire:        apiClient.Brand().Protocol,
+		role:        role,
+		version:     version,
+		relayURLs:   append([]string(nil), relayURLs...),
+		signalKey:   signalKeyFor(version, code, roomID),
+		exchangeCh:  make(chan p2p.Offer, 1),
+		readyCh:     make(chan struct{}, 1),
+		pathCh:      make(chan pathMessage, 8),
 	}
 	if err := writeJSON(ctx, conn, peerproto.Join{
 		Type:       peerproto.TypeJoin,
@@ -429,20 +433,46 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	return nil, errors.Join(failures...)
 }
 
+// httpClientFor picks the proxy/TLS client matching the candidate scheme.
+func (s *signaler) httpClientFor(target string) *http.Client {
+	if strings.HasPrefix(target, "wss://") || strings.HasPrefix(target, "https://") {
+		if s.relaySecure != nil {
+			return s.relaySecure
+		}
+	} else if s.relayPlain != nil {
+		return s.relayPlain
+	}
+	return s.httpClient
+}
+
+// sanitizeRelayError removes the URL (and any userinfo/query) that
+// net/http embeds in *url.Error values.
+func sanitizeRelayError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Err != nil {
+			return urlErr.Err
+		}
+		return errors.New("relay transport error")
+	}
+	return errors.New("relay transport error")
+}
+
 func (s *signaler) dialRelayTarget(ctx context.Context, target string, headers http.Header, subprotocols []string) (*websocket.Conn, error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, relayDialTimeout)
 	defer cancel()
 	conn, response, err := websocket.Dial(attemptCtx, target, &websocket.DialOptions{
-		HTTPClient:   s.httpClient,
+		HTTPClient:   s.httpClientFor(target),
 		HTTPHeader:   headers,
 		Subprotocols: subprotocols,
 	})
 	if err != nil {
+		safe := sanitizeRelayError(err)
 		if response != nil {
 			_ = response.Body.Close()
-			return nil, fmt.Errorf("relay websocket: %w (HTTP %d)", err, response.StatusCode)
+			return nil, fmt.Errorf("relay websocket: %w (HTTP %d)", safe, response.StatusCode)
 		}
-		return nil, fmt.Errorf("relay websocket: %w", err)
+		return nil, fmt.Errorf("relay websocket: %w", safe)
 	}
 	if !allowedRelaySubprotocol(conn.Subprotocol(), s.version, s.wire) {
 		_ = conn.CloseNow()
@@ -481,7 +511,7 @@ func relayPoolTargets(base *url.URL, endpoint string, configured []string) ([]st
 func relayPoolTarget(base *url.URL, value, endpoint string) (string, error) {
 	parsed, err := url.Parse(value)
 	if err != nil {
-		return "", fmt.Errorf("peer: invalid relay URL: %w", err)
+		return "", fmt.Errorf("peer: invalid relay URL: %w", sanitizeRelayError(err))
 	}
 	var target url.URL
 	if parsed.IsAbs() {
@@ -527,10 +557,23 @@ func relayPoolTarget(base *url.URL, value, endpoint string) (string, error) {
 			return "", fmt.Errorf("peer: unsupported relay URL scheme %q", target.Scheme)
 		}
 	}
-	target.Path = joinRelayPath(target.Path, endpoint)
+	appendURLPath(&target, endpoint)
 	target.RawQuery = ""
 	target.Fragment = ""
 	return target.String(), nil
+}
+
+// appendURLPath appends a plain path segment to the URL while keeping Path and
+// RawPath consistent, so escaped base paths are not lost.
+func appendURLPath(target *url.URL, path string) {
+	basePath := target.Path
+	baseRaw := target.EscapedPath()
+	decoded, err := url.PathUnescape(path)
+	if err != nil {
+		decoded = path
+	}
+	target.Path = joinRelayPath(basePath, decoded)
+	target.RawPath = joinRelayPath(baseRaw, path)
 }
 
 func joinRelayPath(prefix, endpoint string) string {
@@ -593,7 +636,7 @@ func websocketTarget(base *url.URL, path string, query url.Values) (string, bool
 	default:
 		target.Scheme = "ws"
 	}
-	target.Path = path
+	appendURLPath(&target, path)
 	target.RawQuery = query.Encode()
 	target.Fragment = ""
 	return target.String(), target.Scheme == "wss"
