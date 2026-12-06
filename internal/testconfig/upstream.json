@@ -12,7 +12,14 @@
     "storage_dir": "opentunnel"
   },
   "protocol": {
-    "bridge_subprotocol": "opentunnel"
+    "bridge_subprotocol": "opentunnel",
+    "mesh_magic": "OPENTUNNEL-MESH/2 ",
+    "mesh_accept_label": "opentunnel mesh/2 accept",
+    "mesh_dial_label": "opentunnel mesh/2 dial",
+    "forward_magic": "OPENTUNNEL-FORWARD/2 ",
+    "forward_label": "opentunnel forward/2",
+    "control_auth_header": "x-opentunnel-auth",
+    "control_label": "opentunnel control/2"
   },
   "brand": {
     "upstream": {

@@ -30,6 +30,13 @@ type CLI struct {
 
 type Protocol struct {
 	BridgeSubprotocol string `json:"bridge_subprotocol"`
+	MeshMagic         string `json:"mesh_magic"`
+	MeshAcceptLabel   string `json:"mesh_accept_label"`
+	MeshDialLabel     string `json:"mesh_dial_label"`
+	ForwardMagic      string `json:"forward_magic"`
+	ForwardLabel      string `json:"forward_label"`
+	ControlAuthHeader string `json:"control_auth_header"`
+	ControlLabel      string `json:"control_label"`
 }
 
 type Brand struct {
