@@ -29,6 +29,9 @@ const (
 	renewalWindow   = 30 * 24 * time.Hour
 	certificatePoll = 2 * time.Second
 	eventQueue      = 1024
+
+	channelHandshakeTimeout = protocol.ConnectTimeoutMS * time.Millisecond
+	channelDialTimeout      = protocol.ConnectTimeoutMS * time.Millisecond
 )
 
 // Routes maps route names to routes.
@@ -763,27 +766,9 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 		}
 	}()
 	tlsConn := tls.Server(server, tlsConfig)
-	dialer := &net.Dialer{}
-	upstream, err := dialer.DialContext(ctx, "tcp", target)
-	if err != nil {
-		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamConnectFailed})
-		_ = tlsConn.Close()
-		result(fmt.Errorf("target connect failed: %w", err))
-		return
-	}
-	if tcp, ok := upstream.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
-	}
-	if len(preamble) > 0 {
-		if _, err := upstream.Write(preamble); err != nil {
-			_ = upstream.Close()
-			_ = tlsConn.Close()
-			sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamIOError})
-			result(err)
-			return
-		}
-	}
 	// TLS server -> raw bridge: frame the encrypted bytes written by the TLS server back to the relay.
+	// This must run before HandshakeContext: the server writes ServerHello
+	// through this pipe, and an unread pipe would deadlock the handshake.
 	sendDone := make(chan struct{})
 	go func() {
 		defer close(sendDone)
@@ -809,6 +794,38 @@ func runChannel(ctx context.Context, results chan channelResult, conn protocol.C
 			}
 		}
 	}()
+	// Complete the local TLS handshake before dialing the target. A visitor
+	// that sends only a ClientHello must not hold a target FD until the idle
+	// timeout; the context deadline aborts the handshake and the channel.
+	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, channelHandshakeTimeout)
+	err := tlsConn.HandshakeContext(handshakeCtx)
+	cancelHandshake()
+	if err != nil {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamIOError})
+		_ = tlsConn.Close()
+		result(fmt.Errorf("TLS handshake failed: %w", err))
+		return
+	}
+	dialer := &net.Dialer{Timeout: channelDialTimeout}
+	upstream, err := dialer.DialContext(ctx, "tcp", target)
+	if err != nil {
+		sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamConnectFailed})
+		_ = tlsConn.Close()
+		result(fmt.Errorf("target connect failed: %w", err))
+		return
+	}
+	if tcp, ok := upstream.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
+	if len(preamble) > 0 {
+		if _, err := upstream.Write(preamble); err != nil {
+			_ = upstream.Close()
+			_ = tlsConn.Close()
+			sendControl(control, protocol.ClientMessage{Type: "reset", Conn: conn, Code: protocol.CodeUpstreamIOError})
+			result(err)
+			return
+		}
+	}
 	var readErr, writeErr error
 	var wait sync.WaitGroup
 	wait.Add(2)
