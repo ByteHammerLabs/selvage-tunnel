@@ -206,33 +206,76 @@ func (s *Postgres) SaveTunnel(ctx context.Context, tunnel *record.StoredTunnel, 
 	}
 	deleted, issuing := recordFlags(tunnel)
 	return timed(ctx, s, "save_tunnel", func(ctx context.Context) (uint64, error) {
-		db := s.gorm.WithContext(ctx)
-		if revision == 0 {
-			result := db.Exec(
-				`INSERT INTO tunnels (id, record, revision, deleted, issuing, updated_at, local_update)
-				 VALUES ($1, $2, 1, $3, $4, $5, 1)`,
-				tunnel.ID, string(stored), flag(deleted), flag(issuing), int64(now))
-			if result.Error != nil {
-				if isDuplicate(result.Error) {
-					return 0, ErrConflict
-				}
-				return 0, storageError(result.Error)
+		return saveTunnelRow(s.gorm.WithContext(ctx), tunnel, stored, revision, now, deleted, issuing)
+	})
+}
+
+// SaveTunnelOwned writes a tunnel record only while owner still holds the
+// certificate job lease. The lease extension and record write share one SQL
+// transaction, so a worker that lost ownership cannot overwrite the new one.
+func (s *Postgres) SaveTunnelOwned(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64, certificateID string, owner string) (uint64, error) {
+	if err := validateIdentifier("tunnel id", tunnel.ID); err != nil {
+		return 0, err
+	}
+	if err := validateIdentifier("certificate id", certificateID); err != nil {
+		return 0, err
+	}
+	stored, err := json.Marshal(tunnel)
+	if err != nil {
+		return 0, fmt.Errorf("encoding a tunnel: %w", err)
+	}
+	deleted, issuing := recordFlags(tunnel)
+	return timed(ctx, s, "save_tunnel_owned", func(ctx context.Context) (uint64, error) {
+		var saved uint64
+		err := s.gorm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			lease := tx.Exec(
+				`UPDATE jobs SET lease_until = $1
+				 WHERE certificate_id = $2 AND lease_owner = $3 AND status = 'pending'`,
+				int64(now)+int64(LeaseMS), certificateID, owner)
+			if lease.Error != nil {
+				return storageError(lease.Error)
 			}
-			return 1, nil
-		}
+			if lease.RowsAffected != 1 {
+				return ErrLeaseLost
+			}
+			revision, writeErr := saveTunnelRow(tx, tunnel, stored, revision, now, deleted, issuing)
+			if writeErr != nil {
+				return writeErr
+			}
+			saved = revision
+			return nil
+		})
+		return saved, err
+	})
+}
+
+// saveTunnelRow performs the revision-checked insert/update on db.
+func saveTunnelRow(db *gorm.DB, tunnel *record.StoredTunnel, stored []byte, revision uint64, now uint64, deleted, issuing bool) (uint64, error) {
+	if revision == 0 {
 		result := db.Exec(
-			`UPDATE tunnels SET record = $1, revision = revision + 1, deleted = $2, issuing = $3,
-			   updated_at = $4, local_update = 1
-			 WHERE id = $5 AND revision = $6`,
-			string(stored), flag(deleted), flag(issuing), int64(now), tunnel.ID, int64(revision))
+			`INSERT INTO tunnels (id, record, revision, deleted, issuing, updated_at, local_update)
+			 VALUES ($1, $2, 1, $3, $4, $5, 1)`,
+			tunnel.ID, string(stored), flag(deleted), flag(issuing), int64(now))
 		if result.Error != nil {
+			if isDuplicate(result.Error) {
+				return 0, ErrConflict
+			}
 			return 0, storageError(result.Error)
 		}
-		if result.RowsAffected == 0 {
-			return 0, ErrConflict
-		}
-		return revision + 1, nil
-	})
+		return 1, nil
+	}
+	result := db.Exec(
+		`UPDATE tunnels SET record = $1, revision = revision + 1, deleted = $2, issuing = $3,
+		   updated_at = $4, local_update = 1
+		 WHERE id = $5 AND revision = $6`,
+		string(stored), flag(deleted), flag(issuing), int64(now), tunnel.ID, int64(revision))
+	if result.Error != nil {
+		return 0, storageError(result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return 0, ErrConflict
+	}
+	return revision + 1, nil
 }
 
 // PutTunnel writes a record regardless of revision, for test seeding.

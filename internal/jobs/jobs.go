@@ -466,7 +466,9 @@ func (j *Jobs) Execute(ctx context.Context, job *store.Job) error {
 	if !j.wanted(ctx, job) {
 		return j.abandon(ctx, job, nil, started)
 	}
-	issue := j.issue(ctx, job, tunnel, certificateID, kind)
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	issue := j.issue(attemptCtx, job, tunnel, certificateID, kind)
 	renew := time.NewTicker(time.Duration(store.LeaseMS/3) * time.Millisecond)
 	defer renew.Stop()
 	var issued *Issued
@@ -479,18 +481,26 @@ wait:
 			break wait
 		case <-renew.C:
 			extended, err := svc.Store.ExtendLease(ctx, job.CertificateID, owner, svc.Now())
-			switch {
-			case err != nil:
+			if err != nil {
 				svc.LogWarn(ctx, "extending a job lease failed", "error", err, "certificate", job.CertificateID)
-			case !extended:
+				cancelAttempt()
+				return nil
+			}
+			if !extended {
 				svc.LogWarn(ctx, "lost the lease on a certificate job", "certificate", job.CertificateID)
+				cancelAttempt()
+				return nil
 			}
 		}
 	}
 	extended, extendErr := svc.Store.ExtendLease(ctx, job.CertificateID, owner, svc.Now())
-	if extendErr == nil && !extended {
-		svc.LogWarn(ctx, "lost the lease on a certificate job; not recording its result",
-			"certificate", job.CertificateID)
+	if extendErr != nil || !extended {
+		if extendErr != nil {
+			svc.LogWarn(ctx, "extending a job lease failed", "error", extendErr, "certificate", job.CertificateID)
+		} else {
+			svc.LogWarn(ctx, "lost the lease on a certificate job; not recording its result",
+				"certificate", job.CertificateID)
+		}
 		return nil
 	}
 	now := svc.Now()
@@ -515,7 +525,12 @@ wait:
 				Chain:       issued.Chain,
 				Expiry:      issued.Expiry,
 			}
-			updated, err := svc.UpdateCertificate(ctx, *tunnel, job.CertificateID, state)
+			updated, err := svc.UpdateCertificateOwned(ctx, *tunnel, job.CertificateID, owner, state)
+			if errors.Is(err, store.ErrLeaseLost) {
+				svc.LogWarn(ctx, "lost the lease on a certificate job; not recording its result",
+					"certificate", job.CertificateID)
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -570,7 +585,10 @@ wait:
 			Type:   protocol.CertificateFailed,
 			Reason: PublicReason(issueErr),
 		}
-		if _, err := svc.UpdateCertificate(ctx, *tunnel, job.CertificateID, state); err != nil {
+		if _, err := svc.UpdateCertificateOwned(ctx, *tunnel, job.CertificateID, owner, state); err != nil {
+			if errors.Is(err, store.ErrLeaseLost) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -606,7 +624,7 @@ func (j *Jobs) issue(
 					Token: challenge.Token,
 					Key:   challenge.Key,
 				}
-				updated, err := j.Service.UpdateCertificate(ctx, *tunnel, certificateID, state)
+				updated, err := j.Service.UpdateCertificateOwned(ctx, *tunnel, certificateID, j.Owner, state)
 				if err != nil {
 					return err
 				}
@@ -657,7 +675,10 @@ func (j *Jobs) refuse(ctx context.Context, job *store.Job, reason string, starte
 			Type:   protocol.CertificateFailed,
 			Reason: reason,
 		}
-		if _, err := j.Service.UpdateCertificate(ctx, *job.TunnelID, job.CertificateID, state); err != nil {
+		if _, err := j.Service.UpdateCertificateOwned(ctx, *job.TunnelID, job.CertificateID, j.Owner, state); err != nil {
+			if errors.Is(err, store.ErrLeaseLost) {
+				return nil
+			}
 			return err
 		}
 	}

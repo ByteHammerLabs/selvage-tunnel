@@ -51,6 +51,9 @@ const maxIdentifier = 191
 // ErrConflict means a tunnel record was imported or changed by another server after it was read.
 var ErrConflict = errors.New("the tunnel changed concurrently; try again")
 
+// ErrLeaseLost means another worker took over the certificate job lease; the old worker must not write a result.
+var ErrLeaseLost = errors.New("the certificate job lease was lost")
+
 // NewerSchemaError means the database was migrated by a newer server.
 type NewerSchemaError struct {
 	Version int64
@@ -218,6 +221,7 @@ type Store interface {
 	TunnelWithAlarm(ctx context.Context, id string) (*AttachSnapshot, error)
 	AttachSnapshot(ctx context.Context, id string, limit time.Duration) (*AttachSnapshot, error)
 	SaveTunnel(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64) (uint64, error)
+	SaveTunnelOwned(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64, certificateID string, owner string) (uint64, error)
 	PutTunnel(ctx context.Context, tunnel *record.StoredTunnel, now uint64) error
 	Alarm(ctx context.Context, id string) (*uint64, error)
 	SetAlarm(ctx context.Context, id string, at *uint64) error

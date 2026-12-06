@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/url"
@@ -1313,5 +1314,50 @@ func TestSaturatingSubClampsClockRollback(t *testing.T) {
 		if got := saturatingSub(testCase.left, testCase.right); got != testCase.want {
 			t.Errorf("saturatingSub(%d, %d) = %d, want %d", testCase.left, testCase.right, got, testCase.want)
 		}
+	}
+}
+
+func TestUpdateCertificateOwnedRejectsLostLease(t *testing.T) {
+	h := newHarness(t)
+	_ = h.tunnel(t0+30*clock.DayMS, nil)
+	job := store.Job{
+		CertificateID: "cert_1",
+		TunnelID:      pointer(tunnelID),
+		Kind:          store.JobIssue,
+		Identifiers:   []string{tunnelID + ".strandtunnel.test"},
+		CSR:           "CSR",
+		CreatedAt:     t0,
+	}
+	if added, err := h.service.Store.AddJob(h.ctx, job, t0); err != nil || !added {
+		t.Fatalf("add_job = (%v, %v)", added, err)
+	}
+	if claimed, err := h.service.Store.ClaimJob(h.ctx, "cert_1", "old", t0); err != nil || claimed == nil {
+		t.Fatalf("claim_job old = (%v, %v)", claimed, err)
+	}
+	ready := protocol.CertificateState{
+		Type:        protocol.CertificateReady,
+		Certificate: "OLD",
+		Chain:       "CHAIN",
+		Expiry:      clock.ISO(t0 + 60*clock.DayMS),
+	}
+	if updated, err := h.service.UpdateCertificateOwned(h.ctx, tunnelID, "cert_1", "old", ready); err != nil || !updated {
+		t.Fatalf("old-owner update = (%v, %v), want success", updated, err)
+	}
+	if claimed, err := h.service.Store.ClaimJob(h.ctx, "cert_1", "new", t0+store.LeaseMS+1); err != nil || claimed == nil {
+		t.Fatalf("claim_job new = (%v, %v)", claimed, err)
+	}
+	stale := ready
+	stale.Certificate = "STALE"
+	if updated, err := h.service.UpdateCertificateOwned(h.ctx, tunnelID, "cert_1", "old", stale); !errors.Is(err, store.ErrLeaseLost) || updated {
+		t.Fatalf("old-owner update after takeover = (%v, %v), want ErrLeaseLost", updated, err)
+	}
+	fresh := ready
+	fresh.Certificate = "FRESH"
+	if updated, err := h.service.UpdateCertificateOwned(h.ctx, tunnelID, "cert_1", "new", fresh); err != nil || !updated {
+		t.Fatalf("new-owner update = (%v, %v), want success", updated, err)
+	}
+	record := h.record()
+	if record.Certificate == nil || record.Certificate.State.Certificate != "FRESH" {
+		t.Fatalf("certificate = %+v, want FRESH", record.Certificate)
 	}
 }
