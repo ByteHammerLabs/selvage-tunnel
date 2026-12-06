@@ -122,7 +122,7 @@ func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code s
 		reject(conn, peerproto.CodeInvalidJoin, "invalid protocol version", 1008)
 		return
 	}
-	if !peerproto.ValidCode(code) {
+	if !validRoom(version, code) {
 		reject(conn, peerproto.CodeInvalidCode, "invalid room code", 1008)
 		return
 	}
@@ -197,7 +197,7 @@ func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code s
 // Relay runs one side of the paired byte relay after the API has upgraded the
 // WebSocket. The token is revalidated here to close the race with ValidRelay.
 func (m *Manager) Relay(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn) {
-	if !validVersion(version) || !m.ValidRelay(version, code, token) {
+	if !validVersion(version) || !validRoom(version, code) || !m.ValidRelay(version, code, token) {
 		reject(conn, peerproto.CodeInvalidRelay, "invalid relay token", 1008)
 		return
 	}
@@ -224,7 +224,7 @@ func (m *Manager) Relay(ctx context.Context, version peerproto.Version, code, to
 // ValidRelay reports whether code/token may open a relay slot. The API uses it
 // before upgrading so an invalid token is a plain HTTP 404.
 func (m *Manager) ValidRelay(version peerproto.Version, code, token string) bool {
-	if !validVersion(version) || !peerproto.ValidCode(code) {
+	if !validVersion(version) || !validRoom(version, code) {
 		return false
 	}
 	m.mu.Lock()
@@ -336,7 +336,14 @@ func roomKey(version peerproto.Version, code string) string {
 }
 
 func validVersion(version peerproto.Version) bool {
-	return version == peerproto.VersionV1 || version == peerproto.VersionV2
+	return version == peerproto.VersionV1 || version == peerproto.VersionV2 || version == peerproto.VersionV3
+}
+
+func validRoom(version peerproto.Version, code string) bool {
+	if version == peerproto.VersionV3 {
+		return peerproto.ValidNameplate(code)
+	}
+	return peerproto.ValidCode(code)
 }
 
 func newRoom(manager *Manager, version peerproto.Version, code string, cfg Config) (*room, error) {

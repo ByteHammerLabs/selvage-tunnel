@@ -55,6 +55,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	flags.Var(&transports, "transport", "transport name (repeatable; default ice-quic)")
 	relayOnly := flags.Bool("relay-only", false, "force the relay path")
 	legacyPairing := flags.Bool("legacy-pairing", false, "use the legacy v1 pairing (not blind against a malicious server)")
+	v2Pairing := flags.Bool("v2-pairing", false, "use v2 pairing with a 26-character code (transition for old servers)")
 	expectedSAS := flags.String("sas", "", "require this six-digit SAS (compare it out of band)")
 	directTimeout := flags.Duration("direct-timeout", 5*time.Second, "direct attempt budget")
 	portMin := flags.Uint("port-min", 0, "ICE UDP port range minimum (0 = system)")
@@ -64,6 +65,9 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	}
 	if *portMin > 65535 || *portMax > 65535 || (*portMax != 0 && *portMin > *portMax) {
 		return fmt.Errorf("invalid ICE port range %d-%d", *portMin, *portMax)
+	}
+	if *legacyPairing && *v2Pairing {
+		return fmt.Errorf("--legacy-pairing and --v2-pairing are mutually exclusive")
 	}
 	if *expectedSAS != "" {
 		if len(*expectedSAS) != 6 {
@@ -89,14 +93,20 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 		selected = []string{}
 	}
 	if creator {
-		generated, err := peerclient.NewCode()
+		var generated string
+		var err error
+		if *legacyPairing || *v2Pairing {
+			generated, err = peerclient.NewCode()
+		} else {
+			generated, err = peerclient.NewCodeV3()
+		}
 		if err != nil {
 			return fmt.Errorf("generating a room code: %w", err)
 		}
 		code = generated
 		_, _ = fmt.Fprintf(stderr, "room code: %s\n", code)
 		_, _ = fmt.Fprintln(stderr, "waiting for peer...")
-	} else if !peerproto.ValidCode(code) {
+	} else if !validPeerCode(code, *legacyPairing || *v2Pairing) {
 		return fmt.Errorf("invalid room code")
 	} else {
 		_, _ = fmt.Fprintf(stderr, "joining room %s...\n", code)
@@ -109,6 +119,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 		PortMin:       uint16(*portMin),
 		PortMax:       uint16(*portMax),
 		LegacyPairing: *legacyPairing,
+		V2Pairing:     *v2Pairing,
 		ExpectedSAS:   *expectedSAS,
 	}
 	if config.LegacyPairing {
@@ -139,6 +150,13 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	_, _ = fmt.Fprintf(stderr, "SAS: %s\n", session.SAS())
 	_, _ = fmt.Fprintf(stderr, "path: %s\n", path)
 	return peerclient.Pump(session, os.Stdin, stdout)
+}
+
+func validPeerCode(code string, legacy bool) bool {
+	if legacy {
+		return peerproto.ValidCode(code)
+	}
+	return peerproto.ValidCodeV3(code)
 }
 
 func envList(name string) []string {

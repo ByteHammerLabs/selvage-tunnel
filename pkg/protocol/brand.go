@@ -20,10 +20,14 @@ type Protocol struct {
 	P2PLegacyRelaySubprotocol string `json:"p2p_legacy_relay_subprotocol"`
 	P2PSubprotocolV2          string `json:"p2p_subprotocol_v2"`
 	P2PRelaySubprotocolV2     string `json:"p2p_relay_subprotocol_v2"`
+	P2PSubprotocolV3          string `json:"p2p_subprotocol_v3"`
+	P2PRelaySubprotocolV3     string `json:"p2p_relay_subprotocol_v3"`
 	P2PALPN                   string `json:"p2p_alpn"`
 	P2PALPNV2                 string `json:"p2p_alpn_v2"`
+	P2PALPNV3                 string `json:"p2p_alpn_v3"`
 	P2PSASDomain              string `json:"p2p_sas_domain"`
 	P2PSASDomainV2            string `json:"p2p_sas_domain_v2"`
+	P2PSASDomainV3            string `json:"p2p_sas_domain_v3"`
 	P2PCertCommonName         string `json:"p2p_cert_common_name"`
 	MeshMagic                 string `json:"mesh_magic"`
 	MeshAcceptLabel           string `json:"mesh_accept_label"`
@@ -156,10 +160,14 @@ func (b Brand) validate() error {
 		"p2p_legacy_relay_subprotocol": b.Protocol.P2PLegacyRelaySubprotocol,
 		"p2p_subprotocol_v2":           b.Protocol.P2PSubprotocolV2,
 		"p2p_relay_subprotocol_v2":     b.Protocol.P2PRelaySubprotocolV2,
+		"p2p_subprotocol_v3":           b.Protocol.P2PSubprotocolV3,
+		"p2p_relay_subprotocol_v3":     b.Protocol.P2PRelaySubprotocolV3,
 		"p2p_alpn":                     b.Protocol.P2PALPN,
 		"p2p_alpn_v2":                  b.Protocol.P2PALPNV2,
+		"p2p_alpn_v3":                  b.Protocol.P2PALPNV3,
 		"p2p_sas_domain":               b.Protocol.P2PSASDomain,
 		"p2p_sas_domain_v2":            b.Protocol.P2PSASDomainV2,
+		"p2p_sas_domain_v3":            b.Protocol.P2PSASDomainV3,
 		"mesh_magic":                   b.Protocol.MeshMagic, "mesh_accept_label": b.Protocol.MeshAcceptLabel,
 		"mesh_dial_label": b.Protocol.MeshDialLabel, "forward_magic": b.Protocol.ForwardMagic,
 		"forward_label": b.Protocol.ForwardLabel, "control_auth_header": b.Protocol.ControlAuthHeader,

@@ -124,6 +124,27 @@ func v2Config(t *testing.T, relay net.Conn) Config {
 	}
 }
 
+func v3Config(t *testing.T, relay net.Conn) Config {
+	t.Helper()
+	brand := protocol.DefaultBrand()
+	code, err := peerproto.NewCodeV3()
+	if err != nil {
+		t.Fatalf("new v3 code: %v", err)
+	}
+	nameplate, secret, err := peerproto.ParseCodeV3(code)
+	if err != nil {
+		t.Fatalf("parse v3 code: %v", err)
+	}
+	return Config{
+		Relay:     func(context.Context) (net.Conn, error) { return relay, nil },
+		Secret:    []byte(secret),
+		RoomID:    nameplate,
+		Version:   VersionV3,
+		ALPN:      brand.Protocol.P2PALPNV3,
+		SASDomain: brand.Protocol.P2PSASDomainV3,
+	}
+}
+
 func v1Config(t *testing.T, relay net.Conn) Config {
 	t.Helper()
 	brand := protocol.DefaultBrand()
@@ -170,6 +191,18 @@ func TestRelayTLSMITM(t *testing.T) {
 		a, b := openRelayPair(t, cfgA, cfgB)
 		if !errors.Is(a.err, ErrAuthFailed) || !errors.Is(b.err, ErrAuthFailed) {
 			t.Fatalf("v2 MITM was not rejected: controlling=%v acceptor=%v", a.err, b.err)
+		}
+	})
+
+	t.Run("v3-channel-binding", func(t *testing.T) {
+		control, accept := mitmRelay(t, brand.Protocol.P2PALPNV3)
+		cfgA := v3Config(t, control)
+		cfgB := v3Config(t, accept)
+		cfgB.Secret = cfgA.Secret
+		cfgB.RoomID = cfgA.RoomID
+		a, b := openRelayPair(t, cfgA, cfgB)
+		if !errors.Is(a.err, ErrAuthFailed) || !errors.Is(b.err, ErrAuthFailed) {
+			t.Fatalf("v3 MITM was not rejected: controlling=%v acceptor=%v", a.err, b.err)
 		}
 	})
 }
@@ -219,5 +252,51 @@ func TestPairingTranscriptBindsExporter(t *testing.T) {
 	second := pairingTranscriptV2("opentunnel.p2p.v2", "room", cert.Leaf, []byte("exporter-b"), []byte("dialer"), []byte("acceptor"))
 	if first == second {
 		t.Fatal("pairing transcript ignored the TLS exporter")
+	}
+}
+
+func TestV3RelayPairsWithoutMITM(t *testing.T) {
+	relayA, relayB := net.Pipe()
+	cfgA := v3Config(t, relayA)
+	cfgB := v3Config(t, relayB)
+	cfgB.Secret = cfgA.Secret
+	cfgB.RoomID = cfgA.RoomID
+	a, b := openRelayPair(t, cfgA, cfgB)
+	if a.err != nil || b.err != nil {
+		t.Fatalf("v3 relay: controlling=%v acceptor=%v", a.err, b.err)
+	}
+	defer func() { _ = a.stream.Close() }()
+	defer func() { _ = b.stream.Close() }()
+	if a.sas == "" || a.sas != b.sas {
+		t.Fatalf("v3 SAS mismatch: %q/%q", a.sas, b.sas)
+	}
+	_ = a.stream.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = b.stream.SetDeadline(time.Now().Add(5 * time.Second))
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := a.stream.Write([]byte("v3-relay"))
+		writeErr <- err
+	}()
+	buffer := make([]byte, len("v3-relay"))
+	if _, err := io.ReadFull(b.stream, buffer); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if string(buffer) != "v3-relay" {
+		t.Fatalf("payload = %q", buffer)
+	}
+}
+
+func TestPairingTranscriptV3BindsNameplate(t *testing.T) {
+	cert, err := selfSigned()
+	if err != nil {
+		t.Fatalf("cert: %v", err)
+	}
+	first := pairingTranscriptV3("opentunnel.p2p.v3", "nameplate-a", cert.Leaf, []byte("exporter"), []byte("dialer"), []byte("acceptor"))
+	second := pairingTranscriptV3("opentunnel.p2p.v3", "nameplate-b", cert.Leaf, []byte("exporter"), []byte("dialer"), []byte("acceptor"))
+	if first == second {
+		t.Fatal("v3 transcript ignored the nameplate")
 	}
 }

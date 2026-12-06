@@ -73,9 +73,12 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		return nil, &client.NoAPIError{Message: apiClient.Brand().Render(apiClient.Brand().NoAPIError, client.Version)}
 	}
 	protocolConfig := apiClient.Brand().Protocol
-	subprotocols := []string{protocolConfig.P2PSubprotocolV2}
-	if version == p2p.VersionV1 {
-		subprotocols = []string{protocolConfig.P2PSubprotocol, protocolConfig.P2PLegacySubprotocol}
+	subprotocols := []string{protocolConfig.P2PSubprotocol, protocolConfig.P2PLegacySubprotocol}
+	switch version {
+	case p2p.VersionV3:
+		subprotocols = []string{protocolConfig.P2PSubprotocolV3}
+	case p2p.VersionV2:
+		subprotocols = []string{protocolConfig.P2PSubprotocolV2}
 	}
 	target, secure := websocketTarget(base, "/api/peer/"+roomID+"/connect", nil)
 	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
@@ -104,7 +107,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		wire:       apiClient.Brand().Protocol,
 		role:       role,
 		version:    version,
-		signalKey:  peerproto.SignalKey(code, roomID),
+		signalKey:  signalKeyFor(version, code, roomID),
 		exchangeCh: make(chan p2p.Offer, 1),
 		readyCh:    make(chan struct{}, 1),
 		pathCh:     make(chan pathMessage, 8),
@@ -222,7 +225,7 @@ func (s *signaler) readLoop() {
 		switch envelope.Type {
 		case peerproto.TypeOffer, peerproto.TypeAnswer:
 			var offer p2p.Offer
-			if s.version == p2p.VersionV2 {
+			if s.version == p2p.VersionV2 || s.version == p2p.VersionV3 {
 				var message sealedSignal
 				if err := json.Unmarshal(data, &message); err != nil {
 					s.fail(fmt.Errorf("peer: invalid sealed offer/answer: %w", err))
@@ -312,7 +315,7 @@ func (s *signaler) Exchange(ctx context.Context, local p2p.Offer) (p2p.Offer, er
 	if s.role == peerproto.RoleCreator {
 		kind = peerproto.TypeOffer
 	}
-	if s.version == p2p.VersionV2 {
+	if s.version == p2p.VersionV2 || s.version == p2p.VersionV3 {
 		plaintext, err := json.Marshal(local)
 		if err != nil {
 			return p2p.Offer{}, err
@@ -391,9 +394,13 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	var query url.Values
 	headers := http.Header{}
 	subprotocols := []string{s.wire.P2PRelaySubprotocol, s.wire.P2PLegacyRelaySubprotocol}
-	if s.version == p2p.VersionV2 {
+	if s.version == p2p.VersionV2 || s.version == p2p.VersionV3 {
 		headers.Set("Authorization", "Bearer "+s.relayToken)
-		subprotocols = []string{s.wire.P2PRelaySubprotocolV2}
+		if s.version == p2p.VersionV3 {
+			subprotocols = []string{s.wire.P2PRelaySubprotocolV3}
+		} else {
+			subprotocols = []string{s.wire.P2PRelaySubprotocolV2}
+		}
 	} else {
 		query = url.Values{"token": {s.relayToken}}
 	}
@@ -417,20 +424,37 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	return newRelayConn(conn), nil
 }
 
-// allowedSignalSubprotocol rejects a silent v1 downgrade when v2 was requested.
-func allowedSignalSubprotocol(value string, version p2p.Version, wire protocol.Protocol) bool {
-	if version == p2p.VersionV2 {
-		return value == wire.P2PSubprotocolV2
+// signalKeyFor derives the v3 key from the separate secret, or the v2 key
+// from the full v2 code.
+func signalKeyFor(version p2p.Version, code, roomID string) [32]byte {
+	if version == p2p.VersionV3 {
+		return peerproto.SignalKeyV3(code, roomID)
 	}
-	return value == wire.P2PSubprotocol || value == wire.P2PLegacySubprotocol
+	return peerproto.SignalKey(code, roomID)
+}
+
+// allowedSignalSubprotocol rejects a silent downgrade when v2/v3 was requested.
+func allowedSignalSubprotocol(value string, version p2p.Version, wire protocol.Protocol) bool {
+	switch version {
+	case p2p.VersionV3:
+		return value == wire.P2PSubprotocolV3
+	case p2p.VersionV2:
+		return value == wire.P2PSubprotocolV2
+	default:
+		return value == wire.P2PSubprotocol || value == wire.P2PLegacySubprotocol
+	}
 }
 
 // allowedRelaySubprotocol applies the same downgrade rule to the relay socket.
 func allowedRelaySubprotocol(value string, version p2p.Version, wire protocol.Protocol) bool {
-	if version == p2p.VersionV2 {
+	switch version {
+	case p2p.VersionV3:
+		return value == wire.P2PRelaySubprotocolV3
+	case p2p.VersionV2:
 		return value == wire.P2PRelaySubprotocolV2
+	default:
+		return value == wire.P2PRelaySubprotocol || value == wire.P2PLegacyRelaySubprotocol
 	}
-	return value == wire.P2PRelaySubprotocol || value == wire.P2PLegacyRelaySubprotocol
 }
 
 func websocketTarget(base *url.URL, path string, query url.Values) (string, bool) {

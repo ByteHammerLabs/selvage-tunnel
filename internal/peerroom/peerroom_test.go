@@ -194,6 +194,67 @@ func pairV2(t *testing.T, server *httptest.Server, room string) (*websocket.Conn
 	return creator, joiner, creatorRelay, joinerRelay
 }
 
+func mustDialV3(t *testing.T, server *httptest.Server, nameplate string) *websocket.Conn {
+	t.Helper()
+	conn, response, err := dial(t, server, nameplate, protocol.DefaultBrand().Protocol.P2PSubprotocolV3)
+	if err != nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		t.Fatalf("v3 dial: %v (status %d)", err, status)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	return conn
+}
+
+func pairV3(t *testing.T, server *httptest.Server, nameplate string) (*websocket.Conn, *websocket.Conn, peerproto.Relay, peerproto.Relay) {
+	t.Helper()
+	creator := mustDialV3(t, server, nameplate)
+	joiner := mustDialV3(t, server, nameplate)
+	join(t, creator, peerproto.RoleCreator, []string{"ice-quic"})
+	join(t, joiner, peerproto.RoleJoiner, []string{"ice-quic"})
+	creatorJoined := readJSON[peerproto.Joined](t, creator)
+	joinerJoined := readJSON[peerproto.Joined](t, joiner)
+	if creatorJoined.Role != peerproto.RoleCreator || joinerJoined.Role != peerproto.RoleJoiner {
+		t.Fatalf("v3 roles = %q / %q", creatorJoined.Role, joinerJoined.Role)
+	}
+	creatorRelay := readJSON[peerproto.Relay](t, creator)
+	joinerRelay := readJSON[peerproto.Relay](t, joiner)
+	if creatorRelay.Token == "" || joinerRelay.Token == "" || creatorRelay.Token == joinerRelay.Token {
+		t.Fatalf("v3 relay tokens = %q / %q", creatorRelay.Token, joinerRelay.Token)
+	}
+	if creatorRelay.Endpoint != "/api/peer/"+nameplate+"/relay" {
+		t.Fatalf("v3 relay endpoint = %q", creatorRelay.Endpoint)
+	}
+	return creator, joiner, creatorRelay, joinerRelay
+}
+
+func dialRelayV3(t *testing.T, server *httptest.Server, relay peerproto.Relay) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	target := wsURL(server, relay.Endpoint)
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+relay.Token)
+	return websocket.Dial(context.Background(), target, &websocket.DialOptions{
+		HTTPHeader:   headers,
+		Subprotocols: []string{protocol.DefaultBrand().Protocol.P2PRelaySubprotocolV3},
+	})
+}
+
+func mustDialRelayV3(t *testing.T, server *httptest.Server, relay peerproto.Relay) *websocket.Conn {
+	t.Helper()
+	conn, response, err := dialRelayV3(t, server, relay)
+	if err != nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		t.Fatalf("v3 relay dial: %v (status %d)", err, status)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	return conn
+}
+
 func dialRelayV2(t *testing.T, server *httptest.Server, relay peerproto.Relay) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 	target := wsURL(server, relay.Endpoint)
@@ -598,5 +659,47 @@ func TestV2RoomCannotBeReused(t *testing.T) {
 	value := readJSON[peerproto.PeerError](t, conn)
 	if value.Code != peerproto.CodeRoomExpired {
 		t.Fatalf("reused room error = %+v", value)
+	}
+}
+
+func TestV3PairUsesDistinctRoleTokensAndHeader(t *testing.T) {
+	_, server := newTestServer(t, peerroom.Config{})
+	nameplate, err := peerproto.NewNameplate()
+	if err != nil {
+		t.Fatalf("new nameplate: %v", err)
+	}
+	creator, joiner, creatorRelay, joinerRelay := pairV3(t, server, nameplate)
+	relayA := mustDialRelayV3(t, server, creatorRelay)
+	relayB := mustDialRelayV3(t, server, joinerRelay)
+	_ = creator.Close(websocket.StatusNormalClosure, "")
+	_ = joiner.Close(websocket.StatusNormalClosure, "")
+	payload := []byte("v3-nameplate")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := relayA.Write(ctx, websocket.MessageBinary, payload); err != nil {
+		t.Fatalf("relay write: %v", err)
+	}
+	if got := readBinaryN(t, relayB, len(payload)); !bytes.Equal(got, payload) {
+		t.Fatalf("relay payload = %q", got)
+	}
+	_ = relayA.Close(websocket.StatusNormalClosure, "")
+	_ = relayB.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestV3RoomCannotBeReused(t *testing.T) {
+	_, server := newTestServer(t, peerroom.Config{})
+	nameplate, err := peerproto.NewNameplate()
+	if err != nil {
+		t.Fatalf("new nameplate: %v", err)
+	}
+	creator, joiner, _, _ := pairV3(t, server, nameplate)
+	_ = creator.Close(websocket.StatusNormalClosure, "")
+	_ = joiner.Close(websocket.StatusNormalClosure, "")
+	time.Sleep(100 * time.Millisecond)
+	conn := mustDialV3(t, server, nameplate)
+	join(t, conn, peerproto.RoleCreator, []string{"ice-quic"})
+	value := readJSON[peerproto.PeerError](t, conn)
+	if value.Code != peerproto.CodeRoomExpired {
+		t.Fatalf("reused v3 room error = %+v", value)
 	}
 }
