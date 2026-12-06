@@ -79,6 +79,9 @@ func (s *Storage) Load(profile string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.tightenProfile(dir); err != nil {
+		return nil, err
+	}
 	file, err := readJSON[tunnelFile](filepath.Join(dir, "tunnel.json"))
 	if err != nil || file == nil {
 		return nil, err
@@ -117,6 +120,9 @@ func (s *Storage) Load(profile string) (*Identity, error) {
 func (s *Storage) LoadPending(profile string) (*PendingIdentity, error) {
 	dir, err := s.profileDir(profile)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.tightenProfile(dir); err != nil {
 		return nil, err
 	}
 	file, err := readJSON[pendingFile](filepath.Join(dir, "pending.json"))
@@ -241,13 +247,65 @@ func (s *Storage) ensureDir(profile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if s.root != "" {
+		if err := os.MkdirAll(s.root, 0o700); err != nil {
+			return "", ioError("creating "+s.root, err)
+		}
+		if err := tightenPath(s.root, 0o700); err != nil {
+			return "", err
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", ioError("creating "+dir, err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", ioError("creating "+dir, err)
+	if err := tightenPath(dir, 0o700); err != nil {
+		return "", err
 	}
 	return dir, nil
+}
+
+// tightenProfile repairs directory and identity-file permissions left by older
+// installations. Symlinks are rejected instead of followed.
+func (s *Storage) tightenProfile(dir string) error {
+	if s.root != "" {
+		if err := tightenPath(s.root, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := tightenPath(dir, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{
+		"token", "private-key.pem", "certificate.pem", "chain.pem",
+		"pending.json", "tunnel.json",
+	} {
+		if err := tightenPath(filepath.Join(dir, name), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tightenPath(path string, mode os.FileMode) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return ioError("inspecting "+path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ioError("refusing to follow symlink "+path, errors.New("symlink"))
+	}
+	if !info.Mode().IsRegular() && !info.IsDir() {
+		return ioError("refusing to tighten non-regular path "+path, errors.New("non-regular"))
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(path, mode); err != nil {
+			return ioError("tightening "+path, err)
+		}
+	}
+	return nil
 }
 
 // prettyJSON renders indented JSON with a trailing newline.
@@ -261,6 +319,10 @@ func prettyJSON(value any) ([]byte, error) {
 
 // readOptional reads a file and returns (nil, nil) when it does not exist.
 func readOptional(path string) (*string, error) {
+	info, lstatErr := os.Lstat(path)
+	if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, ioError("refusing to follow symlink "+path, errors.New("symlink"))
+	}
 	content, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
