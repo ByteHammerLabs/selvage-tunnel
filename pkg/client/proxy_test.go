@@ -241,3 +241,40 @@ func TestProxyReportsRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyConnectHonorsContextDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	accepted := make(chan struct{})
+	go func() {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		close(accepted)
+		defer func() { _ = connection.Close() }()
+		_, _ = io.Copy(io.Discard, connection)
+	}()
+	proxyURL, err := url.Parse("http://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := &dialer{trust: NewTrust(x509.NewCertPool())}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := dialer.tunnel(ctx, proxyURL, "example.com", 443); err == nil {
+		t.Fatal("CONNECT succeeded against a stalled proxy")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("CONNECT took %v, want ctx deadline", elapsed)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy did not accept the connection")
+	}
+}

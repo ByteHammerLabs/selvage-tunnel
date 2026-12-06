@@ -13,12 +13,22 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
 // maxProxyResponseHead is the maximum proxy response header size.
 const maxProxyResponseHead = 16 * 1024
+
+const (
+	proxyConnectTimeout         = 10 * time.Second
+	apiDialTimeout              = 30 * time.Second
+	apiTLSHandshakeTimeout      = 10 * time.Second
+	apiResponseHeaderTimeout    = 30 * time.Second
+	bridgeResponseHeaderTimeout = 10 * time.Second
+	idleConnTimeout             = 90 * time.Second
+)
 
 // ProxyConfig holds this process's proxy settings, read once from the environment at startup.
 type ProxyConfig struct {
@@ -206,7 +216,7 @@ func (d *dialer) tunnel(ctx context.Context, proxy *url.URL, host string, port u
 	proxyAddress := authority(proxyHost, mustPort(proxyPort))
 	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(proxyHost, proxyPort))
 	if err != nil {
-		return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err)}
+		return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err), cause: err}
 	}
 	stream := raw
 	if secure {
@@ -230,17 +240,23 @@ func (d *dialer) tunnel(ctx context.Context, proxy *url.URL, host string, port u
 		fmt.Fprintf(&request, "Proxy-Authorization: Basic %s\r\n", credentials)
 	}
 	request.WriteString("\r\n")
+	deadline := time.Now().Add(proxyConnectTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = stream.SetDeadline(deadline)
 	if _, err := io.WriteString(stream, request.String()); err != nil {
 		_ = stream.Close()
-		return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err)}
+		return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err), cause: err}
 	}
 	status, err := readProxyStatus(stream)
 	if err != nil {
 		_ = stream.Close()
-		return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err)}
+		return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err), cause: err}
 	}
 	switch {
 	case status >= 200 && status <= 299:
+		_ = stream.SetDeadline(time.Time{})
 		return stream, nil
 	case status == 407:
 		_ = stream.Close()
@@ -288,8 +304,13 @@ func readProxyStatus(stream net.Conn) (int, error) {
 // apiTransport returns the API transport: HTTP/2, proxy, and trust roots.
 func apiTransport(trust *Trust, proxies *ProxyConfig) *http.Transport {
 	transport := &http.Transport{
-		TLSClientConfig:   trust.HTTP,
-		ForceAttemptHTTP2: true,
+		TLSClientConfig:       trust.HTTP,
+		ForceAttemptHTTP2:     true,
+		DialContext:           (&net.Dialer{Timeout: apiDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   apiTLSHandshakeTimeout,
+		ResponseHeaderTimeout: apiResponseHeaderTimeout,
+		ExpectContinueTimeout: time.Second,
+		IdleConnTimeout:       idleConnTimeout,
 	}
 	if proxies != nil {
 		transport.Proxy = func(request *http.Request) (*url.URL, error) {
@@ -313,12 +334,16 @@ func requestPort(target *url.URL, secure bool) uint16 {
 // bridgeHTTPClient returns the HTTP client for bridge WebSockets; its custom DialContext handles CONNECT.
 func bridgeHTTPClient(trust *Trust, proxies *ProxyConfig, secure bool) *http.Client {
 	transport := &http.Transport{
-		TLSClientConfig: trust.WebSocket,
+		TLSClientConfig:       trust.WebSocket,
+		TLSHandshakeTimeout:   apiTLSHandshakeTimeout,
+		ResponseHeaderTimeout: bridgeResponseHeaderTimeout,
+		ExpectContinueTimeout: time.Second,
+		IdleConnTimeout:       idleConnTimeout,
 		DialContext: (&dialer{
 			trust:   trust,
 			proxies: proxies,
 			secure:  secure,
 		}).DialContext,
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{Transport: transport, CheckRedirect: sameOriginRedirect}
 }

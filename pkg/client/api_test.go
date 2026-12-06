@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -235,5 +236,109 @@ func TestAPIDoesNotRetryAHostnameMismatch(t *testing.T) {
 	}
 	if got := connections.Load(); got != 1 {
 		t.Fatalf("connections = %d, want 1 (no retry)", got)
+	}
+}
+
+func TestAPIRedirectsSameOriginOnly(t *testing.T) {
+	t.Run("same origin", func(t *testing.T) {
+		var hits atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			hits.Add(1)
+			if request.URL.Path != "/redirected" {
+				http.Redirect(writer, request, "/redirected", http.StatusFound)
+				return
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.example","state":"offline"}`))
+		}))
+		t.Cleanup(server.Close)
+		base, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := NewAPI(base, server.Client())
+		info, err := api.Get(context.Background(), "token", "abc")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if info.ID != "abc" {
+			t.Fatalf("id = %q, want abc", info.ID)
+		}
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("requests = %d, want 2", got)
+		}
+	})
+
+	t.Run("cross origin", func(t *testing.T) {
+		var foreignHits atomic.Int64
+		foreign := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+			foreignHits.Add(1)
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"id":"stolen","hostname":"foreign.example","state":"offline"}`))
+		}))
+		t.Cleanup(foreign.Close)
+		var mainHits atomic.Int64
+		main := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			mainHits.Add(1)
+			http.Redirect(writer, request, foreign.URL+"/api/tunnel/abc", http.StatusFound)
+		}))
+		t.Cleanup(main.Close)
+		base, err := url.Parse(main.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := NewAPI(base, main.Client())
+		_, err = api.Get(context.Background(), "token", "abc")
+		if err == nil {
+			t.Fatal("Get followed a cross-origin redirect")
+		}
+		if !errors.Is(err, errCrossOriginRedirect) {
+			t.Fatalf("error = %v, want cross-origin refusal", err)
+		}
+		if IsTransient(err) {
+			t.Fatalf("cross-origin redirect classified as transient: %v", err)
+		}
+		if got := mainHits.Load(); got != 1 {
+			t.Fatalf("origin requests = %d, want 1 (no retry)", got)
+		}
+		if got := foreignHits.Load(); got != 0 {
+			t.Fatalf("foreign requests = %d, want 0", got)
+		}
+	})
+}
+
+func TestAPIResponseBodyLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(strings.Repeat("a", int(maxAPIResponseBody)+1)))
+	}))
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(base, server.Client())
+	_, err = api.Get(context.Background(), "token", "abc")
+	var invalid *InvalidError
+	if !errors.As(err, &invalid) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("error = %v, want a body-size error", err)
+	}
+}
+
+func TestAPIHTTPClientHasDefensiveTimeouts(t *testing.T) {
+	transport := apiTransport(NewTrust(x509.NewCertPool()), nil)
+	if transport.DialContext == nil || transport.TLSHandshakeTimeout == 0 || transport.ResponseHeaderTimeout == 0 {
+		t.Fatalf("transport lacks defensive timeouts: %+v", transport)
+	}
+	base, err := url.Parse("https://example.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(base, &http.Client{Transport: transport})
+	if api.http.Timeout != apiRequestTimeout {
+		t.Fatalf("client timeout = %v, want %v", api.http.Timeout, apiRequestTimeout)
+	}
+	if api.http.CheckRedirect == nil {
+		t.Fatal("client has no redirect policy")
 	}
 }

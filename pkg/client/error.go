@@ -126,11 +126,17 @@ func isTLSVerificationError(err error) bool {
 	return errors.As(err, &systemRoots)
 }
 
+// isFatalRedirectError reports whether an HTTP client redirect policy rejected
+// the request. Redirect policy failures are deterministic and must not retry.
+func isFatalRedirectError(err error) bool {
+	return errors.Is(err, errCrossOriginRedirect) || errors.Is(err, errTooManyRedirects)
+}
+
 // IsTransient reports whether an error is an API retryable status or an HTTP
 // connection, timeout, or request-stage failure. Client.ensure uses it to decide whether a local certificate remains usable while the API is unreachable.
-// Certificate verification failures are fatal.
+// Certificate verification and redirect policy failures are fatal.
 func IsTransient(err error) bool {
-	if isTLSVerificationError(err) {
+	if isTLSVerificationError(err) || isFatalRedirectError(err) {
 		return false
 	}
 	var api *APIError
