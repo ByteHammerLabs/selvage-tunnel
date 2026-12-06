@@ -32,24 +32,25 @@ type outbound struct {
 }
 
 type peer struct {
-	id         string
-	role       string
-	transports []string
-	private    bool
-	conn       net.Conn
-	reader     *websocket.Reader
-	writer     *websocket.Writer
-	room       *room
-	send       chan outbound
-	done       chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	gone       atomic.Bool
-	closing    atomic.Bool
-	closeOnce  sync.Once
+	id             string
+	role           string
+	transports     []string
+	private        bool
+	privateVersion int
+	conn           net.Conn
+	reader         *websocket.Reader
+	writer         *websocket.Writer
+	room           *room
+	send           chan outbound
+	done           chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	gone           atomic.Bool
+	closing        atomic.Bool
+	closeOnce      sync.Once
 }
 
-func newPeer(conn net.Conn, reader *websocket.Reader, writer *websocket.Writer, role string, transports []string, private bool, queue int) (*peer, error) {
+func newPeer(conn net.Conn, reader *websocket.Reader, writer *websocket.Writer, role string, transports []string, private bool, privateVersion int, queue int) (*peer, error) {
 	id, err := peerproto.NewPeerID()
 	if err != nil {
 		return nil, err
@@ -59,17 +60,18 @@ func newPeer(conn net.Conn, reader *websocket.Reader, writer *websocket.Writer, 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &peer{
-		id:         id,
-		role:       role,
-		transports: append([]string(nil), transports...),
-		private:    private,
-		conn:       conn,
-		reader:     reader,
-		writer:     writer,
-		send:       make(chan outbound, queue),
-		done:       make(chan struct{}),
-		ctx:        ctx,
-		cancel:     cancel,
+		id:             id,
+		role:           role,
+		transports:     append([]string(nil), transports...),
+		private:        private,
+		privateVersion: privateVersion,
+		conn:           conn,
+		reader:         reader,
+		writer:         writer,
+		send:           make(chan outbound, queue),
+		done:           make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
 	}, nil
 }
 
@@ -199,6 +201,7 @@ func (p *peer) readLoop() {
 				p.room.close(1000, closeMessage.Reason)
 				return
 			default:
+				// Unknown types are additive and ignored (docs/P2P.md §2).
 			}
 		case websocket.KindBinary:
 			p.room.closeWithError(peerproto.CodeInvalidMessage, "unexpected binary frame", 1008, "unexpected binary frame")

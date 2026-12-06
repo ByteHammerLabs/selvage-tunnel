@@ -72,26 +72,34 @@ func (r *room) pair() {
 	r.pairSent = true
 	creator, joiner := r.creator, r.joiner
 	common := peerproto.CommonTransports(creator.transports, joiner.transports)
-	private := creator.private && joiner.private
+	private := creator.private && joiner.private &&
+		creator.privateVersion == joiner.privateVersion &&
+		creator.privateVersion == peerproto.PrivateCellV2
+	privateVersion := 0
+	if private {
+		privateVersion = peerproto.PrivateCellV2
+	}
 	r.mu.Unlock()
 
 	creatorJoined, err := json.Marshal(peerproto.Joined{
-		Type:       peerproto.TypeJoined,
-		Peer:       joiner.id,
-		Role:       peerproto.RoleCreator,
-		Transports: common,
-		Private:    private,
+		Type:           peerproto.TypeJoined,
+		Peer:           joiner.id,
+		Role:           peerproto.RoleCreator,
+		Transports:     common,
+		Private:        private,
+		PrivateVersion: privateVersion,
 	})
 	if err != nil {
 		r.close(1011, "internal error")
 		return
 	}
 	joinerJoined, err := json.Marshal(peerproto.Joined{
-		Type:       peerproto.TypeJoined,
-		Peer:       creator.id,
-		Role:       peerproto.RoleJoiner,
-		Transports: common,
-		Private:    private,
+		Type:           peerproto.TypeJoined,
+		Peer:           creator.id,
+		Role:           peerproto.RoleJoiner,
+		Transports:     common,
+		Private:        private,
+		PrivateVersion: privateVersion,
 	})
 	if err != nil {
 		r.close(1011, "internal error")

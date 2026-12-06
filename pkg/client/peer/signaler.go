@@ -120,12 +120,17 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		readyCh:     make(chan struct{}, 1),
 		pathCh:      make(chan pathMessage, 8),
 	}
+	privateVersion := 0
+	if private {
+		privateVersion = peerproto.PrivateCellV2
+	}
 	if err := writeJSON(ctx, conn, peerproto.Join{
-		Type:       peerproto.TypeJoin,
-		Role:       role,
-		Transports: transports,
-		Client:     peerproto.Client{Version: client.Version},
-		Private:    private,
+		Type:           peerproto.TypeJoin,
+		Role:           role,
+		Transports:     transports,
+		Client:         peerproto.Client{Version: client.Version},
+		Private:        private,
+		PrivateVersion: privateVersion,
 	}); err != nil {
 		_ = conn.CloseNow()
 		return nil, fmt.Errorf("peer: join: %w", err)
@@ -176,9 +181,9 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		_ = conn.CloseNow()
 		return nil, fmt.Errorf("peer: server assigned role %q, want %q", joined.Role, role)
 	}
-	if private && !joined.Private {
+	if private && (!joined.Private || joined.PrivateVersion != peerproto.PrivateCellV2) {
 		_ = conn.CloseNow()
-		return nil, errors.New("peer: the other side or server does not support private mode")
+		return nil, errors.New("peer: the other side or server does not support private mode v2")
 	}
 	signaler.private = joined.Private
 	signaler.direct = joinedHas(joined.Transports, p2p.TransportICEQUIC)
@@ -401,6 +406,13 @@ func (s *signaler) Close() {
 	})
 }
 
+func (s *signaler) privateKeys() (send, recv [32]byte) {
+	if !s.private {
+		return send, recv
+	}
+	return privateCellKeys(s.signalKey, s.role == peerproto.RoleCreator)
+}
+
 func (s *signaler) relayRequest() (http.Header, []string) {
 	headers := http.Header{}
 	subprotocols := []string{s.wire.P2PRelaySubprotocolV2}
@@ -428,7 +440,8 @@ func (s *signaler) relayDialers() []p2p.RelayDialer {
 			if err != nil {
 				return nil, err
 			}
-			return newRelayConn(conn, s.private), nil
+			sendKey, recvKey := s.privateKeys()
+			return newRelayConn(conn, s.private, sendKey, recvKey), nil
 		})
 	}
 	return dialers
@@ -447,7 +460,8 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	for index, target := range targets {
 		conn, err := s.dialRelayTarget(ctx, target, headers, subprotocols)
 		if err == nil {
-			return newRelayConn(conn, s.private), nil
+			sendKey, recvKey := s.privateKeys()
+			return newRelayConn(conn, s.private, sendKey, recvKey), nil
 		}
 		failures = append(failures, fmt.Errorf("peer: relay candidate %d: %w", index+1, err))
 		if ctx.Err() != nil {
