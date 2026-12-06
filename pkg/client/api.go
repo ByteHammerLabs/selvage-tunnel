@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -17,6 +18,15 @@ import (
 
 // Version is the client version used in the User-Agent.
 const Version = "0.6.2"
+
+const (
+	// maxAPIResponseBody bounds regular API responses; certificates get a
+	// larger budget because a chain can contain several intermediates.
+	maxAPIResponseBody         = 1 << 20
+	maxCertificateResponseBody = 4 << 20
+	apiRequestTimeout          = 60 * time.Second
+	maxRedirects               = 10
+)
 
 // NoAPIError means the profile has no API endpoint configured. The message is
 // rendered from config/brand.json, not hardcoded here.
@@ -47,7 +57,13 @@ func (a *API) BridgeSubprotocol() string { return a.brand.Protocol.BridgeSubprot
 // NewAPI returns an API client; httpClient must already be configured with trust roots and a proxy.
 func NewAPI(base *url.URL, httpClient *http.Client) *API {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{}
+	}
+	if httpClient.Timeout == 0 {
+		httpClient.Timeout = apiRequestTimeout
+	}
+	if httpClient.CheckRedirect == nil {
+		httpClient.CheckRedirect = sameOriginRedirect
 	}
 	return &API{base: base, http: httpClient, retryScale: 1, brand: protocol.DefaultBrand()}
 }
@@ -102,7 +118,7 @@ func (a *API) send(ctx context.Context, repeat protocol.Repeat, build func() (*h
 			if attempt >= protocol.Retries || !protocol.RetryableStatus(uint16(response.StatusCode), repeat) {
 				return nil, errorResponse(response)
 			}
-			_, _ = io.Copy(io.Discard, response.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxAPIResponseBody))
 			_ = response.Body.Close()
 		} else {
 			if attempt >= protocol.Retries || !retryableError(err, repeat) {
@@ -133,7 +149,7 @@ func (a *API) send(ctx context.Context, repeat protocol.Repeat, build func() (*h
 // retryableError reports whether a request can be retried: idempotent requests
 // may retry connection, timeout, and request-stage failures; one-shot requests retry only failures before the connection is established.
 func retryableError(err error, repeat protocol.Repeat) bool {
-	if isTLSVerificationError(err) {
+	if isTLSVerificationError(err) || isFatalRedirectError(err) {
 		return false
 	}
 	var urlErr *url.Error
@@ -150,7 +166,7 @@ func retryableError(err error, repeat protocol.Repeat) bool {
 // errorResponse prefers an API error body and otherwise falls back to the status message.
 func errorResponse(response *http.Response) error {
 	defer func() { _ = response.Body.Close() }()
-	body, _ := io.ReadAll(response.Body)
+	body, _ := readLimitedBody(response.Body, maxAPIResponseBody)
 	var apiError protocol.APIError
 	tag, message := "HttpError", protocol.StatusMessage(uint16(response.StatusCode), string(body))
 	if err := json.Unmarshal(body, &apiError); err == nil {
@@ -158,6 +174,73 @@ func errorResponse(response *http.Response) error {
 		message = apiError.Message
 	}
 	return &APIError{Status: response.StatusCode, Tag: tag, Message: message}
+}
+
+// readLimitedBody reads at most limit bytes. A body larger than the limit is
+// rejected before it can be fully buffered.
+func readLimitedBody(body io.Reader, limit int64) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, &InvalidError{Message: fmt.Sprintf("API response body exceeds %d bytes", limit)}
+	}
+	return data, nil
+}
+
+// decodeJSON reads a bounded response body and decodes one JSON value.
+func decodeJSON(response *http.Response, target any, limit int64) error {
+	data, err := readLimitedBody(response.Body, limit)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, target)
+}
+
+var (
+	errCrossOriginRedirect = errors.New("client: refusing cross-origin redirect")
+	errTooManyRedirects    = errors.New("client: too many redirects")
+)
+
+// sameOriginRedirect only follows redirects that stay on the original origin
+// (scheme, hostname, and effective port). This keeps bearer tokens and API
+// paths from being sent to a third party.
+func sameOriginRedirect(request *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return errTooManyRedirects
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	if !sameOrigin(via[0].URL, request.URL) {
+		return errCrossOriginRedirect
+	}
+	return nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Scheme, b.Scheme) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(target *url.URL) string {
+	if port := target.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(target.Scheme) {
+	case "https", "wss":
+		return "443"
+	case "http", "ws":
+		return "80"
+	default:
+		return ""
+	}
 }
 
 // Create creates a tunnel with POST /api/tunnel and an empty JSON object.
@@ -175,7 +258,7 @@ func (a *API) Create(ctx context.Context) (*protocol.CreateTunnelResponse, error
 	}
 	defer func() { _ = response.Body.Close() }()
 	var created protocol.CreateTunnelResponse
-	if err := json.NewDecoder(response.Body).Decode(&created); err != nil {
+	if err := decodeJSON(response, &created, maxAPIResponseBody); err != nil {
 		return nil, err
 	}
 	return &created, nil
@@ -191,7 +274,7 @@ func (a *API) Get(ctx context.Context, token, id string) (*protocol.TunnelInfo, 
 	}
 	defer func() { _ = response.Body.Close() }()
 	var info protocol.TunnelInfo
-	if err := json.NewDecoder(response.Body).Decode(&info); err != nil {
+	if err := decodeJSON(response, &info, maxAPIResponseBody); err != nil {
 		return nil, err
 	}
 	return &info, nil
@@ -216,7 +299,7 @@ func (a *API) BindCertificate(ctx context.Context, token, id, csr string) (*prot
 	}
 	defer func() { _ = response.Body.Close() }()
 	var info protocol.CertificateInfo
-	if err := json.NewDecoder(response.Body).Decode(&info); err != nil {
+	if err := decodeJSON(response, &info, maxCertificateResponseBody); err != nil {
 		return nil, err
 	}
 	return &info, nil
@@ -232,7 +315,7 @@ func (a *API) Certificate(ctx context.Context, token, id string) (*protocol.Cert
 	}
 	defer func() { _ = response.Body.Close() }()
 	var info protocol.CertificateInfo
-	if err := json.NewDecoder(response.Body).Decode(&info); err != nil {
+	if err := decodeJSON(response, &info, maxCertificateResponseBody); err != nil {
 		return nil, err
 	}
 	return &info, nil
@@ -246,7 +329,7 @@ func (a *API) Remove(ctx context.Context, token, id string) error {
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, response.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxAPIResponseBody))
 	return response.Body.Close()
 }
 
