@@ -159,9 +159,12 @@ without it they skip explicitly.
 - P2P v3/v2 encrypt offer/answer metadata with a code-derived AEAD and bind the
   pairing HMAC to the TLS exporter. The server still sees connection source IPs,
   timing, and frame sizes. Use `--relay-only`/TURN or a proxy when IP privacy
-  matters. `--sas <6 digits>` can require an out-of-band SAS comparison.
-- Blind Peer P0 is in progress: v3 one-time pairing is implemented; Ed25519
-  identity/TOFU, metadata log redaction, and P2P v1 removal are pending.
+  matters. `--sas <6 digits>` can require an out-of-band SAS comparison;
+  `--expect-identity <fingerprint>` can require a pinned Ed25519 identity.
+- Blind Peer P0 is in progress: v3 one-time pairing and Ed25519 identity/TOFU/QR/SAS
+  are implemented; metadata log redaction and P2P v1 removal are pending. Use
+  `peer identity`, `peer trust`, `peer verify`, and `--expect-identity` to inspect
+  or pin a peer fingerprint.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 

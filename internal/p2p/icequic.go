@@ -19,6 +19,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
+	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
 )
 
 // iceQUIC is the "ice-quic" transport: ICE for the UDP path, QUIC for the
@@ -49,6 +50,9 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && cfg.RoomID == "" {
 		return nil, errors.New("p2p: v2/v3 room ID is required")
 	}
+	if cfg.Version == VersionV3 && (cfg.Identity == nil || cfg.Trust == nil) {
+		return nil, ErrNoIdentity
+	}
 	cert, err := selfSigned()
 	if err != nil {
 		return nil, fmt.Errorf("p2p: local certificate: %w", err)
@@ -59,11 +63,11 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	// authenticated relay is used immediately.
 	var relayStream Stream
 	var relayConn net.Conn
-	var relaySAS string
+	var relaySAS, relayPeerIdentity string
 	var relayErr error
 	if cfg.Relay != nil {
 		relayCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
-		relayStream, relayConn, relaySAS, relayErr = openRelay(relayCtx, cfg, controlling, cert)
+		relayStream, relayConn, relaySAS, relayPeerIdentity, relayErr = openRelay(relayCtx, cfg, controlling, cert)
 		cancel()
 	} else {
 		relayErr = ErrNoRelay
@@ -100,7 +104,7 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	if relayStream == nil {
 		return nil, joinErrors(directErr, relayErr)
 	}
-	return &Session{stream: relayStream, direct: false, sas: relaySAS, relay: relayConn}, nil
+	return &Session{stream: relayStream, direct: false, sas: relaySAS, peerIdentity: relayPeerIdentity, relay: relayConn}, nil
 }
 
 func joinErrors(directErr, relayErr error) error {
@@ -237,11 +241,20 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 	}
 
 	packetConn := &icePacketConn{conn: conn}
-	tlsConfig := &tls.Config{
-		Certificates:       []tls.Certificate{cert},
-		NextProtos:         []string{cfg.ALPN},
-		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true, // self-signed; the pairing HMAC and SAS authenticate the peer
+	var tlsConfig *tls.Config
+	var verifier *peerproto.Verifier
+	if cfg.Version == VersionV3 {
+		tlsConfig, verifier, err = peerproto.TLSConfig(cfg.Identity, cfg.Trust, cfg.ExpectedIdentity, cfg.ALPN, !controlling)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		tlsConfig = &tls.Config{
+			Certificates:       []tls.Certificate{cert},
+			NextProtos:         []string{cfg.ALPN},
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true, // self-signed; the pairing HMAC and SAS authenticate the peer
+		}
 	}
 	quicConfig := &quic.Config{
 		HandshakeIdleTimeout: cfg.directBudget(),
@@ -282,6 +295,9 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
 	}
 	tlsState := qconn.ConnectionState().TLS
+	if cfg.Version == VersionV3 {
+		sas = sasCodeV3(cfg.Secret, cfg.Identity.Fingerprint, verifier.PeerFingerprint(), cfg.SASDomain)
+	}
 	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && tlsState.NegotiatedProtocol != cfg.ALPN {
 		_ = stream.Close()
 		_ = qconn.CloseWithError(0, "")
@@ -290,6 +306,9 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 	var authErr error
 	if cfg.Version == VersionV2 || cfg.Version == VersionV3 {
 		acceptor := cert.Leaf
+		if cfg.Version == VersionV3 {
+			acceptor = tlsConfig.Certificates[0].Leaf
+		}
 		if controlling {
 			acceptor = firstCertificate(tlsState.PeerCertificates)
 		}
@@ -304,7 +323,7 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 			return nil, fmt.Errorf("p2p: direct TLS exporter: %w", err)
 		}
 		if cfg.Version == VersionV3 {
-			authErr = authenticateV3(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+			authErr = authenticateV3(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, cfg.Identity.Fingerprint, verifier.PeerFingerprint(), exporter)
 		} else {
 			authErr = authenticateV2(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
 		}
@@ -317,21 +336,35 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 		return nil, authFailure(authErr)
 	}
 	success = true
-	return &Session{stream: stream, direct: true, sas: sas, conn: qconn, agent: agent}, nil
+	peerIdentity := ""
+	if cfg.Version == VersionV3 {
+		peerIdentity = verifier.PeerFingerprint()
+	}
+	return &Session{stream: stream, direct: true, sas: sas, peerIdentity: peerIdentity, conn: qconn, agent: agent}, nil
 }
 
 // openRelay dials the paired relay and wraps it in mutual TLS + the pairing
 // HMAC. The relay only sees TLS ciphertext.
-func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certificate) (Stream, net.Conn, string, error) {
+func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certificate) (Stream, net.Conn, string, string, error) {
 	raw, err := cfg.Relay(ctx)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", "", err
 	}
-	tlsConfig := &tls.Config{
-		Certificates:       []tls.Certificate{cert},
-		NextProtos:         []string{cfg.ALPN},
-		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true, // self-signed; the pairing HMAC and SAS authenticate the peer
+	var tlsConfig *tls.Config
+	var verifier *peerproto.Verifier
+	if cfg.Version == VersionV3 {
+		tlsConfig, verifier, err = peerproto.TLSConfig(cfg.Identity, cfg.Trust, cfg.ExpectedIdentity, cfg.ALPN, !controlling)
+		if err != nil {
+			_ = raw.Close()
+			return nil, nil, "", "", err
+		}
+	} else {
+		tlsConfig = &tls.Config{
+			Certificates:       []tls.Certificate{cert},
+			NextProtos:         []string{cfg.ALPN},
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true, // self-signed; the pairing HMAC and SAS authenticate the peer
+		}
 	}
 	var conn *tls.Conn
 	if controlling {
@@ -341,7 +374,10 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
-		return nil, nil, "", fmt.Errorf("p2p: relay tls: %w", err)
+		if cfg.Version == VersionV3 {
+			return nil, nil, "", "", authFailure(err)
+		}
+		return nil, nil, "", "", fmt.Errorf("p2p: relay tls: %w", err)
 	}
 	var sas string
 	if controlling {
@@ -349,14 +385,20 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 	} else {
 		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
 	}
+	if cfg.Version == VersionV3 {
+		sas = sasCodeV3(cfg.Secret, cfg.Identity.Fingerprint, verifier.PeerFingerprint(), cfg.SASDomain)
+	}
 	state := conn.ConnectionState()
 	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && state.NegotiatedProtocol != cfg.ALPN {
 		_ = conn.Close()
-		return nil, nil, "", fmt.Errorf("p2p: relay negotiated ALPN %q, want %q", state.NegotiatedProtocol, cfg.ALPN)
+		return nil, nil, "", "", fmt.Errorf("p2p: relay negotiated ALPN %q, want %q", state.NegotiatedProtocol, cfg.ALPN)
 	}
 	var authErr error
 	if cfg.Version == VersionV2 || cfg.Version == VersionV3 {
 		acceptor := cert.Leaf
+		if cfg.Version == VersionV3 {
+			acceptor = tlsConfig.Certificates[0].Leaf
+		}
 		if controlling {
 			acceptor = firstCertificate(state.PeerCertificates)
 		}
@@ -367,10 +409,10 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 		exporter, err := state.ExportKeyingMaterial(label, nil, 32)
 		if err != nil {
 			_ = conn.Close()
-			return nil, nil, "", fmt.Errorf("p2p: relay TLS exporter: %w", err)
+			return nil, nil, "", "", fmt.Errorf("p2p: relay TLS exporter: %w", err)
 		}
 		if cfg.Version == VersionV3 {
-			authErr = authenticateV3(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+			authErr = authenticateV3(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, cfg.Identity.Fingerprint, verifier.PeerFingerprint(), exporter)
 		} else {
 			authErr = authenticateV2(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
 		}
@@ -379,9 +421,13 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 	}
 	if authErr != nil {
 		_ = conn.Close()
-		return nil, nil, "", authFailure(authErr)
+		return nil, nil, "", "", authFailure(authErr)
 	}
-	return conn, raw, sas, nil
+	peerIdentity := ""
+	if cfg.Version == VersionV3 {
+		peerIdentity = verifier.PeerFingerprint()
+	}
+	return conn, raw, sas, peerIdentity, nil
 }
 
 func authFailure(err error) error {

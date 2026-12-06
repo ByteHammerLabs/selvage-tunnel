@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -16,10 +17,11 @@ import (
 
 // relayPairResult is one side of openRelay.
 type relayPairResult struct {
-	stream Stream
-	conn   net.Conn
-	sas    string
-	err    error
+	stream       Stream
+	conn         net.Conn
+	sas          string
+	peerIdentity string
+	err          error
 }
 
 // openRelayPair runs both sides against the supplied relay ends.
@@ -40,11 +42,11 @@ func openRelayPair(t *testing.T, cfgA, cfgB Config) (relayPairResult, relayPairR
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		a.stream, a.conn, a.sas, a.err = openRelay(ctx, cfgA, true, certA)
+		a.stream, a.conn, a.sas, a.peerIdentity, a.err = openRelay(ctx, cfgA, true, certA)
 	}()
 	go func() {
 		defer wg.Done()
-		b.stream, b.conn, b.sas, b.err = openRelay(ctx, cfgB, false, certB)
+		b.stream, b.conn, b.sas, b.peerIdentity, b.err = openRelay(ctx, cfgB, false, certB)
 	}()
 	wg.Wait()
 	return a, b
@@ -135,11 +137,22 @@ func v3Config(t *testing.T, relay net.Conn) Config {
 	if err != nil {
 		t.Fatalf("parse v3 code: %v", err)
 	}
+	dir := t.TempDir()
+	identity, err := peerproto.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatalf("identity: %v", err)
+	}
+	trust, err := peerproto.LoadTrustStore(filepath.Join(dir, "trust.json"))
+	if err != nil {
+		t.Fatalf("trust: %v", err)
+	}
 	return Config{
 		Relay:     func(context.Context) (net.Conn, error) { return relay, nil },
 		Secret:    []byte(secret),
 		RoomID:    nameplate,
 		Version:   VersionV3,
+		Identity:  identity,
+		Trust:     trust,
 		ALPN:      brand.Protocol.P2PALPNV3,
 		SASDomain: brand.Protocol.P2PSASDomainV3,
 	}
@@ -294,8 +307,8 @@ func TestPairingTranscriptV3BindsNameplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cert: %v", err)
 	}
-	first := pairingTranscriptV3("opentunnel.p2p.v3", "nameplate-a", cert.Leaf, []byte("exporter"), []byte("dialer"), []byte("acceptor"))
-	second := pairingTranscriptV3("opentunnel.p2p.v3", "nameplate-b", cert.Leaf, []byte("exporter"), []byte("dialer"), []byte("acceptor"))
+	first := pairingTranscriptV3("opentunnel.p2p.v3", "nameplate-a", cert.Leaf, "identity-a", "identity-b", []byte("exporter"), []byte("dialer"), []byte("acceptor"))
+	second := pairingTranscriptV3("opentunnel.p2p.v3", "nameplate-b", cert.Leaf, "identity-a", "identity-b", []byte("exporter"), []byte("dialer"), []byte("acceptor"))
 	if first == second {
 		t.Fatal("v3 transcript ignored the nameplate")
 	}

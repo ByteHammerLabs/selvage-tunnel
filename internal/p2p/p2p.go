@@ -63,6 +63,7 @@ var (
 	ErrNoRelay      = errors.New("p2p: no relay configured")
 	ErrAuthFailed   = errors.New("p2p: pairing authentication failed")
 	ErrBadTransport = errors.New("p2p: unsupported transport")
+	ErrNoIdentity   = errors.New("p2p: v3 identity/trust is missing")
 )
 
 // Offer is the transport-specific payload exchanged through the room. The
@@ -111,8 +112,13 @@ type Config struct {
 	// Version selects the pairing transcript. The zero value is v1 so older
 	// callers and tests keep their behavior.
 	Version Version
-	// RoomID is the public v2 rendezvous ID. It is ignored for v1.
+	// RoomID is the public v2 rendezvous ID or v3 nameplate. It is ignored for v1.
 	RoomID string
+	// Identity and Trust are required for v3: the persistent Ed25519 identity
+	// and the local TOFU store.
+	Identity         *peerproto.Identity
+	Trust            *peerproto.TrustStore
+	ExpectedIdentity string
 	// ALPN and SASDomain come from the brand protocol configuration.
 	ALPN      string
 	SASDomain string
@@ -162,15 +168,16 @@ type Stream interface {
 // or the relay (TLS over the paired relay stream); both are authenticated by
 // the same pairing HMAC.
 type Session struct {
-	mu          sync.Mutex
-	stream      Stream
-	direct      bool
-	sas         string
-	conn        *quic.Conn
-	relay       net.Conn
-	relayStream Stream
-	agent       io.Closer
-	closed      bool
+	mu           sync.Mutex
+	stream       Stream
+	direct       bool
+	sas          string
+	peerIdentity string
+	conn         *quic.Conn
+	relay        net.Conn
+	relayStream  Stream
+	agent        io.Closer
+	closed       bool
 }
 
 // Direct reports whether the session uses the direct path.
@@ -211,10 +218,13 @@ func (s *Session) RelayStream() Stream {
 	return nil
 }
 
-// SAS returns the six-digit short authentication string derived from the
-// pairing secret and the acceptor's certificate. Peers display it so users can
-// detect an active signaling MITM (the first version only displays it).
+// SAS returns the six-digit short authentication string. v3 binds it to both
+// peer identity fingerprints; v1/v2 derive it from the acceptor certificate.
 func (s *Session) SAS() string { return s.sas }
+
+// PeerIdentity returns the verified v3 peer identity fingerprint, or "" for
+// v1/v2 sessions.
+func (s *Session) PeerIdentity() string { return s.peerIdentity }
 
 // Close stops the session. It is idempotent.
 func (s *Session) Close() error {
@@ -281,6 +291,22 @@ func pairingMAC(key [32]byte, label string, first, second []byte) [32]byte {
 	var out [32]byte
 	copy(out[:], mac.Sum(nil))
 	return out
+}
+
+// sasCodeV3 derives the v3 SAS from the secret and both identity
+// fingerprints. The fingerprints are sorted so both peers derive the same code.
+func sasCodeV3(secret []byte, identityA, identityB, domain string) string {
+	if identityB < identityA {
+		identityA, identityB = identityB, identityA
+	}
+	h := sha256.New()
+	h.Write([]byte(domain + ":sas:v3:"))
+	h.Write(secret)
+	h.Write([]byte(identityA))
+	h.Write([]byte(identityB))
+	sum := h.Sum(nil)
+	n := binary.BigEndian.Uint32(sum[:4]) % 1000000
+	return fmt.Sprintf("%06d", n)
 }
 
 // sasCode derives the six-digit SAS from the pairing secret and the acceptor
@@ -483,12 +509,17 @@ func pairingKeyV3(secret []byte, domain string) [32]byte {
 // pairingTranscriptV3 binds the one-time nameplate, acceptor certificate,
 // TLS exporter, and both nonces. Unlike v2, the public identifier is not
 // derived from the secret.
-func pairingTranscriptV3(domain, nameplate string, acceptor *x509.Certificate, exporter, dialerNonce, acceptorNonce []byte) [32]byte {
+func pairingTranscriptV3(domain, nameplate string, acceptor *x509.Certificate, identityA, identityB string, exporter, dialerNonce, acceptorNonce []byte) [32]byte {
+	if identityB < identityA {
+		identityA, identityB = identityB, identityA
+	}
 	h := sha256.New()
 	_, _ = h.Write([]byte("opentunnel.p2p.v3:transcript"))
 	writePairingField(h, []byte(domain))
 	writePairingField(h, []byte(nameplate))
 	writePairingField(h, acceptor.Raw)
+	writePairingField(h, []byte(identityA))
+	writePairingField(h, []byte(identityB))
 	writePairingField(h, exporter)
 	writePairingField(h, dialerNonce)
 	writePairingField(h, acceptorNonce)
@@ -500,7 +531,7 @@ func pairingTranscriptV3(domain, nameplate string, acceptor *x509.Certificate, e
 // authenticateV3 runs the mutual HMAC challenge with the v3 transcript. The
 // signature is intentionally separate from authenticate so v1 wire behavior is
 // untouched.
-func authenticateV3(ctx context.Context, stream Stream, secret []byte, domain, roomID string, controlling bool, acceptor *x509.Certificate, exporter []byte) error {
+func authenticateV3(ctx context.Context, stream Stream, secret []byte, domain, roomID string, controlling bool, acceptor *x509.Certificate, identityA, identityB string, exporter []byte) error {
 	if roomID == "" {
 		return errors.New("p2p: v3 nameplate is empty")
 	}
@@ -533,7 +564,7 @@ func authenticateV3(ctx context.Context, stream Stream, secret []byte, domain, r
 		if _, err := io.ReadFull(stream, got[:]); err != nil {
 			return err
 		}
-		transcript := pairingTranscriptV3(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
+		transcript := pairingTranscriptV3(domain, roomID, acceptor, identityA, identityB, exporter, dialerNonce[:], acceptorNonce[:])
 		want := pairingMAC(key, "acceptor", transcript[:], nil)
 		if !hmac.Equal(got[:], want[:]) {
 			return ErrAuthFailed
@@ -553,7 +584,7 @@ func authenticateV3(ctx context.Context, stream Stream, secret []byte, domain, r
 	if _, err := stream.Write(acceptorNonce[:]); err != nil {
 		return err
 	}
-	transcript := pairingTranscriptV3(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
+	transcript := pairingTranscriptV3(domain, roomID, acceptor, identityA, identityB, exporter, dialerNonce[:], acceptorNonce[:])
 	proof := pairingMAC(key, "acceptor", transcript[:], nil)
 	if _, err := stream.Write(proof[:]); err != nil {
 		return err
