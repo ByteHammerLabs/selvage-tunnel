@@ -1361,3 +1361,42 @@ func TestUpdateCertificateOwnedRejectsLostLease(t *testing.T) {
 		t.Fatalf("certificate = %+v, want FRESH", record.Certificate)
 	}
 }
+
+func TestPendingBridgesAreLimited(t *testing.T) {
+	h := newHarness(t)
+	h.tunnel(t0+30*clock.DayMS, nil)
+	bridges := make([]*Bridge, 0, MaxPendingBridges)
+	for index := 0; index < MaxPendingBridges; index++ {
+		bridge, err := h.service.RegisterBridge(h.ctx, tunnelID, make(chan Outbound, 1), ClientInfo{Client: "none"})
+		if err != nil || bridge == nil {
+			t.Fatalf("register bridge %d = (%v, %v)", index, bridge, err)
+		}
+		bridges = append(bridges, bridge)
+		t.Cleanup(bridge.Cancel)
+	}
+	if _, err := h.service.RegisterBridge(h.ctx, tunnelID, make(chan Outbound, 1), ClientInfo{Client: "none"}); !errors.Is(err, ErrTooManyPendingBridges) {
+		t.Fatalf("register over the limit = %v, want ErrTooManyPendingBridges", err)
+	}
+	if session, code := h.attach(bridges[0], []string{"@"}); session == "" {
+		t.Fatalf("attach after limit = %q", code)
+	}
+	if bridge, err := h.service.RegisterBridge(h.ctx, tunnelID, make(chan Outbound, 1), ClientInfo{Client: "none"}); err != nil || bridge == nil {
+		t.Fatalf("register after one attach = (%v, %v), want success", bridge, err)
+	} else {
+		t.Cleanup(bridge.Cancel)
+	}
+}
+
+func TestAuthorizeBridge(t *testing.T) {
+	h := newHarness(t)
+	h.tunnel(t0+30*clock.DayMS, nil)
+	if ok, err := h.service.AuthorizeBridge(h.ctx, tunnelID, "token"); err != nil || !ok {
+		t.Fatalf("correct token = (%v, %v), want true", ok, err)
+	}
+	if ok, err := h.service.AuthorizeBridge(h.ctx, tunnelID, "wrong"); err != nil || ok {
+		t.Fatalf("wrong token = (%v, %v), want false", ok, err)
+	}
+	if ok, err := h.service.AuthorizeBridge(h.ctx, "missing123456", "token"); err != nil || ok {
+		t.Fatalf("missing tunnel = (%v, %v), want false", ok, err)
+	}
+}
