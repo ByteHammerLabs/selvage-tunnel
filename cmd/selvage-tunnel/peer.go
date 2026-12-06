@@ -27,16 +27,19 @@ func (values *stringList) Set(value string) error {
 
 func peerCommand(apiClient *client.Client, arguments []string, stdout, stderr io.Writer) error {
 	if len(arguments) == 0 {
-		return fmt.Errorf("usage: %s peer host|join <code> [flags] | peer identity|trust|verify", apiClient.Brand().Name)
+		return fmt.Errorf("usage: %s peer host [--code-file <path>] | peer join <code>|--code-file <path> | peer identity|trust|verify", apiClient.Brand().Name)
 	}
 	switch arguments[0] {
 	case "host":
 		return runPeer(apiClient, true, "", arguments[1:], stdout, stderr)
 	case "join":
-		if len(arguments) < 2 {
-			return fmt.Errorf("usage: %s peer join <code> [flags]", apiClient.Brand().Name)
+		code := ""
+		flags := arguments[1:]
+		if len(arguments) >= 2 && !strings.HasPrefix(arguments[1], "-") {
+			code = arguments[1]
+			flags = arguments[2:]
 		}
-		return runPeer(apiClient, false, arguments[1], arguments[2:], stdout, stderr)
+		return runPeer(apiClient, false, code, flags, stdout, stderr)
 	case "identity":
 		return runPeerIdentity(apiClient, stdout)
 	case "trust":
@@ -60,6 +63,7 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	flags.Var(&stuns, "stun", "STUN/TURN URL (repeatable; default SELVAGE_P2P_STUN)")
 	flags.Var(&transports, "transport", "transport name (repeatable; default ice-quic)")
 	relayOnly := flags.Bool("relay-only", false, "force the relay path")
+	codeFile := flags.String("code-file", "", "read/write the room code from a 0600 file")
 	v2Pairing := flags.Bool("v2-pairing", false, "use v2 pairing with a 26-character code (transition for old servers)")
 	expectedSAS := flags.String("sas", "", "require this six-digit SAS (compare it out of band)")
 	expectedIdentity := flags.String("expect-identity", "", "require this peer identity fingerprint")
@@ -71,6 +75,17 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 	}
 	if *portMin > 65535 || *portMax > 65535 || (*portMax != 0 && *portMin > *portMax) {
 		return fmt.Errorf("invalid ICE port range %d-%d", *portMin, *portMax)
+	}
+	positional := flags.Args()
+	if code == "" && len(positional) > 0 {
+		code = positional[0]
+		positional = positional[1:]
+	}
+	if len(positional) > 0 {
+		return fmt.Errorf("unexpected argument %q", positional[0])
+	}
+	if code != "" && *codeFile != "" {
+		return fmt.Errorf("use either a room code or --code-file, not both")
 	}
 	if *expectedIdentity != "" && *v2Pairing {
 		return fmt.Errorf("--expect-identity requires v3 pairing")
@@ -119,12 +134,34 @@ func runPeer(apiClient *client.Client, creator bool, code string, arguments []st
 			return fmt.Errorf("generating a room code: %w", err)
 		}
 		code = generated
-		_, _ = fmt.Fprintf(stderr, "room code: %s\n", code)
+		if *codeFile != "" {
+			if err := writeRoomCode(*codeFile, code); err != nil {
+				return fmt.Errorf("writing the room code: %w", err)
+			}
+			_, _ = fmt.Fprintf(stderr, "room code file: %s\n", *codeFile)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "room code: %s\n", code)
+		}
 		_, _ = fmt.Fprintln(stderr, "waiting for peer...")
-	} else if !validPeerCode(code, *v2Pairing) {
-		return fmt.Errorf("invalid room code")
 	} else {
-		_, _ = fmt.Fprintf(stderr, "joining room %s...\n", code)
+		if *codeFile != "" {
+			read, err := readRoomCode(*codeFile)
+			if err != nil {
+				return fmt.Errorf("reading the room code: %w", err)
+			}
+			code = read
+		}
+		if code == "" {
+			return fmt.Errorf("usage: %s peer join <code> or --code-file <path>", apiClient.Brand().Name)
+		}
+		if !validPeerCode(code, *v2Pairing) {
+			return fmt.Errorf("invalid room code")
+		}
+		if *codeFile != "" {
+			_, _ = fmt.Fprintf(stderr, "joining room from %s...\n", *codeFile)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "joining room %s...\n", code)
+		}
 	}
 	config := peerclient.Config{
 		Client:           apiClient,
@@ -227,6 +264,29 @@ func runPeerVerify(apiClient *client.Client, arguments []string, stdout io.Write
 		_, _ = fmt.Fprintln(stdout, "unknown")
 	}
 	return nil
+}
+
+func writeRoomCode(path, code string) error {
+	return writePrivate(path, []byte(code+"\n"))
+}
+
+func readRoomCode(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("room code file must be 0600")
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	code := strings.TrimSpace(string(content))
+	if code == "" {
+		return "", fmt.Errorf("room code file is empty")
+	}
+	return code, nil
 }
 
 func validPeerCode(code string, v2 bool) bool {

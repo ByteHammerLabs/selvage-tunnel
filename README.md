@@ -162,12 +162,13 @@ without it they skip explicitly.
   privacy. The server still sees connection source IPs, timing, and frame sizes.
   P2P room logs do not contain nameplates, tokens, source IPs, or ICE metadata.
   `--sas <6 digits>` can require an out-of-band SAS comparison;
-  `--expect-identity <fingerprint>` can require a pinned Ed25519 identity.
-- Blind Peer P0 is nearly complete: v3 one-time pairing, Ed25519 identity/TOFU/QR/SAS,
-  metadata log redaction, relay-only privacy, and P2P v1 removal are implemented;
-  the remaining engineering item is direct-path MITM/downgrade coverage and
-  `--code-file`. Use `peer identity`, `peer trust`, `peer verify`, and
-  `--expect-identity` to inspect or pin a peer fingerprint.
+  `--expect-identity <fingerprint>` can require a pinned Ed25519 identity;
+  `--code-file <path>` keeps the room code out of argv/stderr.
+- Blind Peer P0 is complete: v3 one-time pairing, Ed25519 identity/TOFU/QR/SAS,
+  metadata log redaction, relay-only privacy, P2P v1 removal, direct QUIC
+  identity/ALPN regression coverage, and `--code-file` are implemented. Use
+  `peer identity`, `peer trust`, `peer verify`, `--expect-identity`, and
+  `--code-file` to inspect/pin a peer or keep the room code out of argv.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 

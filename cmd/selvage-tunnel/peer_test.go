@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
 )
 
 func TestPeerCommandUsage(t *testing.T) {
@@ -77,5 +81,42 @@ func TestPeerIdentityTrustCommands(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "unknown") {
 		t.Fatalf("verify after remove = %q", out.String())
+	}
+}
+
+func TestPeerCodeFile(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "room-code")
+	code, err := peerproto.NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	if err := writeRoomCode(path, code); err != nil {
+		t.Fatalf("write code: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat code: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("code file mode = %v", info.Mode().Perm())
+	}
+	read, err := readRoomCode(path)
+	if err != nil || read != code {
+		t.Fatalf("read code = %q, %v", read, err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	if _, err := readRoomCode(path); err == nil {
+		t.Fatal("readable code file was accepted")
+	}
+	if err := writeRoomCode(path, "not-a-code"); err != nil {
+		t.Fatalf("write invalid code: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"peer", "join", "--code-file", path}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "invalid room code") {
+		t.Fatalf("join with invalid code file = %v", err)
 	}
 }
