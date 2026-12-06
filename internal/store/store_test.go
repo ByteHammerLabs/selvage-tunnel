@@ -216,10 +216,25 @@ func TestCountsTimeoutIsLongerThanQueryTimeout(t *testing.T) {
 }
 
 func TestDatabaseURLRejectsNonSocketHost(t *testing.T) {
-	if _, err := ConnectOptions("postgres://u:p@db.example.com/db?host=evil.example"); err == nil {
-		t.Fatal("a remote host= value was accepted")
+	for _, raw := range []string{
+		"postgres://u:p@db.example.com/db?host=evil.example",
+		"postgres://u:p@db.example.com/db?host=/var/run/postgresql,db.example.com",
+		"postgres://u:p@db.example.com/db?host=@abstract",
+		"postgres://u:p@db.example.com/db?host=/var/run/postgresql&host=db.example.com",
+		"postgres://u:p@db.example.com/db?host=/var/run/postgresql,",
+	} {
+		if _, err := ConnectOptions(raw); err == nil {
+			t.Fatalf("invalid host= was accepted: %s", raw)
+		}
 	}
-	if _, err := ConnectOptions("postgres://u:p@localhost/db?host=/var/run/postgresql"); err != nil {
+	options, err := ConnectOptions("postgres://u:p@db.example.com/db?host=/var/run/postgresql&sslmode=disable")
+	if err != nil {
 		t.Fatalf("absolute socket path: %v", err)
+	}
+	if !options.Local {
+		t.Fatal("socket host was not marked local")
+	}
+	if _, err := ConnectOptions("postgres://u:p@db.example.com/db?host=/var/run/postgresql,/tmp&sslmode=disable"); err != nil {
+		t.Fatalf("multiple socket paths: %v", err)
 	}
 }
