@@ -342,3 +342,25 @@ func TestAPIHTTPClientHasDefensiveTimeouts(t *testing.T) {
 		t.Fatal("client has no redirect policy")
 	}
 }
+
+func TestAPIKeepsBasePathAndEscapesTunnelID(t *testing.T) {
+	base, err := url.Parse("https://api.example.test/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(base, nil)
+	request, err := api.request(http.MethodGet, tunnelPath("a/b", ""), "token", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if got, want := request.URL.EscapedPath(), "/prefix/api/tunnel/a%2Fb"; got != want {
+		t.Fatalf("request path = %q, want %q", got, want)
+	}
+	connect := api.ConnectURL("a/b")
+	if got, want := connect.EscapedPath(), "/prefix/api/tunnel/a%2Fb/connect"; got != want {
+		t.Fatalf("connect path = %q, want %q", got, want)
+	}
+	if connect.Scheme != "wss" || connect.Host != "api.example.test" {
+		t.Fatalf("connect URL = %s", connect.String())
+	}
+}

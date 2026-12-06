@@ -278,3 +278,20 @@ func TestProxyConnectHonorsContextDeadline(t *testing.T) {
 		t.Fatal("proxy did not accept the connection")
 	}
 }
+
+func TestProxyFromEnvironmentRejectsMalformedURL(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://[::1")
+	t.Setenv("http_proxy", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("all_proxy", "")
+	config := ProxyFromEnvironment()
+	_, err := config.proxyFor("example.test", 80, false)
+	if err == nil || !strings.Contains(err.Error(), "HTTP_PROXY") {
+		t.Fatalf("proxyFor error = %v, want an HTTP_PROXY error", err)
+	}
+	if strings.Contains(err.Error(), "::1") {
+		t.Fatalf("error leaked the proxy URL: %v", err)
+	}
+}

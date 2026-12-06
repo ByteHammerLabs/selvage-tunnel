@@ -36,27 +36,30 @@ type ProxyConfig struct {
 	httpsProxy *url.URL
 	allProxy   *url.URL
 	noProxy    []string
+	httpErr    error
+	httpsErr   error
+	allErr     error
 }
 
 // ProxyFromEnvironment reads HTTPS_PROXY, HTTP_PROXY,
 // ALL_PROXY, and NO_PROXY (in any case) for both API and bridge traffic.
 func ProxyFromEnvironment() *ProxyConfig {
-	get := func(upper, lower string) *url.URL {
+	get := func(upper, lower string) (*url.URL, error) {
 		value := os.Getenv(upper)
 		if value == "" {
 			value = os.Getenv(lower)
 		}
 		if value == "" {
-			return nil
+			return nil, nil
 		}
 		if !strings.Contains(value, "://") {
 			value = "http://" + value
 		}
 		parsed, err := url.Parse(value)
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("invalid %s proxy URL", upper)
 		}
-		return parsed
+		return parsed, nil
 	}
 	noProxy := os.Getenv("NO_PROXY")
 	if noProxy == "" {
@@ -68,24 +71,39 @@ func ProxyFromEnvironment() *ProxyConfig {
 			entries = append(entries, trimmed)
 		}
 	}
+	httpProxy, httpErr := get("HTTP_PROXY", "http_proxy")
+	httpsProxy, httpsErr := get("HTTPS_PROXY", "https_proxy")
+	allProxy, allErr := get("ALL_PROXY", "all_proxy")
 	return &ProxyConfig{
-		httpProxy:  get("HTTP_PROXY", "http_proxy"),
-		httpsProxy: get("HTTPS_PROXY", "https_proxy"),
-		allProxy:   get("ALL_PROXY", "all_proxy"),
+		httpProxy:  httpProxy,
+		httpsProxy: httpsProxy,
+		allProxy:   allProxy,
 		noProxy:    entries,
+		httpErr:    httpErr,
+		httpsErr:   httpsErr,
+		allErr:     allErr,
 	}
 }
 
 // proxyFor returns the proxy for a ws/wss target; secure=true means wss.
 func (c *ProxyConfig) proxyFor(host string, port uint16, secure bool) (*url.URL, error) {
 	environment := c.httpProxy
+	environmentErr := c.httpErr
 	if secure {
 		environment = c.httpsProxy
+		environmentErr = c.httpsErr
+	}
+	if environment == nil && environmentErr != nil {
+		return nil, environmentErr
 	}
 	if environment == nil {
 		environment = c.allProxy
+		environmentErr = c.allErr
 	}
 	if environment == nil {
+		if environmentErr != nil {
+			return nil, environmentErr
+		}
 		return nil, nil
 	}
 	if c.bypass(host, port) {
