@@ -34,6 +34,35 @@ func TestDefaultBrandComesFromConfig(t *testing.T) {
 	}
 }
 
+func TestDefaultBrandKeepsUpstreamWireTokens(t *testing.T) {
+	upstream := testconfig.Get().Protocol
+	for _, profile := range []string{DefaultBrand().Profile, testconfig.Get().Brand.Upstream.Profile} {
+		brand, err := LoadBrand(func(key string) (string, bool) {
+			if key == "BRAND_PROFILE" {
+				return profile, true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatalf("LoadBrand(%q): %v", profile, err)
+		}
+		for name, pair := range map[string][2]string{
+			"bridge subprotocol": {brand.Protocol.BridgeSubprotocol, upstream.BridgeSubprotocol},
+			"mesh magic":         {brand.Protocol.MeshMagic, upstream.MeshMagic},
+			"mesh accept label":  {brand.Protocol.MeshAcceptLabel, upstream.MeshAcceptLabel},
+			"mesh dial label":    {brand.Protocol.MeshDialLabel, upstream.MeshDialLabel},
+			"forward magic":      {brand.Protocol.ForwardMagic, upstream.ForwardMagic},
+			"forward label":      {brand.Protocol.ForwardLabel, upstream.ForwardLabel},
+			"control auth":       {brand.Protocol.ControlAuthHeader, upstream.ControlAuthHeader},
+			"control label":      {brand.Protocol.ControlLabel, upstream.ControlLabel},
+		} {
+			if pair[0] != pair[1] {
+				t.Fatalf("profile %q %s = %q, upstream = %q", profile, name, pair[0], pair[1])
+			}
+		}
+	}
+}
+
 func TestProfilesAreConfigData(t *testing.T) {
 	expected := testconfig.Get().Brand.Upstream
 	upstream := loadBrand(t, map[string]string{"BRAND_PROFILE": expected.Profile})

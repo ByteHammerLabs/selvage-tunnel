@@ -12,12 +12,12 @@
     "p2p_sas_domain_v3": "opentunnel.p2p.v3",
     "p2p_cert_common_name": "selvage-tunnel-p2p",
     "mesh_magic": "OPENTUNNEL-MESH/2 ",
-    "mesh_accept_label": "selvage-tunnel mesh/2 accept",
-    "mesh_dial_label": "selvage-tunnel mesh/2 dial",
+    "mesh_accept_label": "opentunnel mesh/2 accept",
+    "mesh_dial_label": "opentunnel mesh/2 dial",
     "forward_magic": "OPENTUNNEL-FORWARD/2 ",
-    "forward_label": "selvage-tunnel forward/2",
+    "forward_label": "opentunnel forward/2",
     "control_auth_header": "x-opentunnel-auth",
-    "control_label": "selvage-tunnel control/2"
+    "control_label": "opentunnel control/2"
   },
   "profiles": {
     "selvage-tunnel": {
