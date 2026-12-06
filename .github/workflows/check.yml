@@ -32,6 +32,17 @@ jobs:
       - run: make fmt vet
       - run: make build
       - run: make test
+      - name: Vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --build-arg VERSION=ci-${GITHUB_SHA::12} -t selvage-tunnel-server:ci .
+      - run: docker run --rm selvage-tunnel-server:ci --version
 
   typescript:
     runs-on: ubuntu-latest

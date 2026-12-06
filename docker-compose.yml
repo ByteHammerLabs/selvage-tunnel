@@ -35,7 +35,6 @@ services:
     env_file:
       - deploy/server.env
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-selvage-tunnel}:${POSTGRES_PASSWORD:?}@${POSTGRES_IP:-172.31.0.10}:5432/${POSTGRES_DB:-selvage-tunnel}?sslmode=disable
       TLS_LISTEN: 0.0.0.0:8443
       HTTP_LISTEN: 0.0.0.0:8080
       METRICS_LISTEN: 0.0.0.0:9090

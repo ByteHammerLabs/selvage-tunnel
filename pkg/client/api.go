@@ -17,7 +17,9 @@ import (
 )
 
 // Version is the client version used in the User-Agent.
-const Version = "0.6.2"
+// Release builds can override it with
+// -X github.com/ByteHammerLabs/selvage-tunnel/pkg/client.Version=<version>.
+var Version = "0.6.2"
 
 const (
 	// maxAPIResponseBody bounds regular API responses; certificates get a
