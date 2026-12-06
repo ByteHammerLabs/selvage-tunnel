@@ -26,6 +26,7 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/service"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/store"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/testconfig"
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
 const (
@@ -341,4 +342,21 @@ func loadContract(t *testing.T) []contractCase {
 		t.Fatalf("%d cases, want %d", len(fixture.Cases), contractCaseCount)
 	}
 	return fixture.Cases
+}
+
+func TestContractTunnelInfoCertificateID(t *testing.T) {
+	for _, contract := range loadContract(t) {
+		if contract.Name != "get after bind" {
+			continue
+		}
+		var info protocol.TunnelInfo
+		if err := json.Unmarshal(contract.Response.Body, &info); err != nil {
+			t.Fatalf("decoding get after bind: %v", err)
+		}
+		if info.CertificateID == nil || *info.CertificateID == "" {
+			t.Fatalf("certificate ID = %v, want the contract certificateID", info.CertificateID)
+		}
+		return
+	}
+	t.Fatal("worker contract has no get after bind case")
 }
