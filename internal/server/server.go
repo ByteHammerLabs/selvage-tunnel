@@ -83,6 +83,8 @@ type Server struct {
 	Issuer *issuer.Issuer
 	// handshakes holds the API handshake slots (capacity `maxHandshakes`).
 	handshakes chan struct{}
+	// trustedProxies decides whether a TCP peer may supply a PROXY header.
+	trustedProxies limits.TrustedProxies
 }
 
 // userAgentTransport adds the brand's fixed `User-Agent` (`<server-prefix>/<version>`) to every request.
@@ -384,16 +386,17 @@ func WithStore(cfg config.Config, clk clock.Clock, st store.Store) (*Server, err
 	app.Peer = peerRooms
 
 	return &Server{
-		App:          app,
-		Peer:         peerRooms,
-		Jobs:         jobRunner,
-		Certificates: certificates,
-		Resolver:     resolver,
-		Cluster:      cl,
-		Config:       cfg,
-		LocalCA:      localCA,
-		Issuer:       builtIssuer,
-		handshakes:   make(chan struct{}, maxHandshakes),
+		App:            app,
+		Peer:           peerRooms,
+		Jobs:           jobRunner,
+		Certificates:   certificates,
+		Resolver:       resolver,
+		Cluster:        cl,
+		Config:         cfg,
+		LocalCA:        localCA,
+		Issuer:         builtIssuer,
+		handshakes:     make(chan struct{}, maxHandshakes),
+		trustedProxies: rateLimits.Proxies,
 	}, nil
 }
 
@@ -482,7 +485,7 @@ func (s *Server) ServeTLS(ctx context.Context, listener net.Listener) {
 
 // Connection routes API and tunnel traffic by SNI.
 func (s *Server) Connection(conn net.Conn, peer net.Addr, acceptor *cryptotls.Config) {
-	accepted, err := relay.Accept(conn, peer, s.Config.ProxyProtocol)
+	accepted, err := relay.Accept(conn, peer, s.Config.ProxyProtocol, s.trustedProxies)
 	if err != nil {
 		metrics.Visitor(metrics.HelloOutcome(err))
 		logging.Log("debug", "TCP connection rejected", map[string]any{
