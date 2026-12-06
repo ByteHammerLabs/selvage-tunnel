@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -13,7 +15,7 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
-// apiServer returns the given status codes in order, then 200 with a tunnel JSON body.
+// apiServer 对齐上游 `server(statuses)`：依次返回状态码，用完后 200 + tunnel JSON。
 func apiServer(t *testing.T, statuses []int) (*API, *atomic.Int64) {
 	t.Helper()
 	var count atomic.Int64
@@ -26,7 +28,7 @@ func apiServer(t *testing.T, statuses []int) (*API, *atomic.Int64) {
 		writer.Header().Set("Content-Type", "text/html")
 		writer.WriteHeader(status)
 		if status == http.StatusOK {
-			_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.selvage-tunnel.example","state":"offline"}`))
+			_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.strandtunnel.example","state":"offline"}`))
 			return
 		}
 		_, _ = writer.Write([]byte("<html><body>error code: 525</body></html>"))
@@ -104,7 +106,7 @@ func TestAPIDoesNotRetryClientErrors(t *testing.T) {
 	}
 }
 
-// countingTransport simulates a failure before the connection is established.
+// countingTransport 模拟连接建立前的失败。
 type countingTransport struct{ count atomic.Int64 }
 
 func (transport *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -125,14 +127,14 @@ func TestAPIRetriesConnectionFailures(t *testing.T) {
 	}
 }
 
-// timeoutFailure simulates a read timeout after the request has been sent (response phase), not a failure before connection establishment.
+// timeoutFailure 模拟请求已发出后读超时（响应阶段），不是连接建立前失败。
 type timeoutFailure struct{}
 
 func (timeoutFailure) Error() string   { return "i/o timeout" }
 func (timeoutFailure) Timeout() bool   { return true }
 func (timeoutFailure) Temporary() bool { return true }
 
-// timeoutTransport counts attempts and returns a read timeout; http.Client wraps it in *url.Error.
+// timeoutTransport 统计尝试次数并返回读超时；http.Client 会把它包进 *url.Error。
 type timeoutTransport struct{ count atomic.Int64 }
 
 func (transport *timeoutTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -140,8 +142,8 @@ func (transport *timeoutTransport) RoundTrip(*http.Request) (*http.Response, err
 	return nil, &net.OpError{Op: "read", Net: "tcp", Err: timeoutFailure{}}
 }
 
-// TestAPIDoesNotRetryCreationAfterAReadTimeout verifies that a one-shot request
-// retries only failures before the connection is established; a response timeout must not resend POST /api/tunnel.
+// TestAPIDoesNotRetryCreationAfterAReadTimeout 对齐上游 `api.rs:179-184`：
+// `Repeat::Once` 只重试连接建立前的失败，响应超时不得重发 POST /api/tunnel。
 func TestAPIDoesNotRetryCreationAfterAReadTimeout(t *testing.T) {
 	transport := &timeoutTransport{}
 	base, _ := url.Parse("http://example.invalid")
@@ -155,7 +157,7 @@ func TestAPIDoesNotRetryCreationAfterAReadTimeout(t *testing.T) {
 	}
 }
 
-// TestAPIRetriesIdempotentReadTimeout verifies that idempotent GET requests still retry timeouts.
+// TestAPIRetriesIdempotentReadTimeout 对齐同一分支：幂等 GET 仍可重试超时。
 func TestAPIRetriesIdempotentReadTimeout(t *testing.T) {
 	transport := &timeoutTransport{}
 	base, _ := url.Parse("http://example.invalid")
@@ -166,5 +168,72 @@ func TestAPIRetriesIdempotentReadTimeout(t *testing.T) {
 	}
 	if got := transport.count.Load(); got != int64(protocol.Retries)+1 {
 		t.Fatalf("Get attempts = %d, want %d", got, int64(protocol.Retries)+1)
+	}
+}
+
+// countingTLSAPI starts an HTTPS API with the supplied client TLS config and
+// counts accepted TCP connections, including failed handshakes.
+func countingTLSAPI(t *testing.T, authority *testAuthority, clientConfig *tls.Config) (*API, *atomic.Int64) {
+	t.Helper()
+	var connections atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.example","state":"offline"}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{authority.certificate}, MinVersion: tls.VersionTLS12}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(base, &http.Client{Transport: &http.Transport{TLSClientConfig: clientConfig}})
+	api.SetRetryScale(1000)
+	return api, &connections
+}
+
+func TestAPIDoesNotRetryAnUntrustedCA(t *testing.T) {
+	authority := newTestAuthority(t)
+	api, connections := countingTLSAPI(t, authority, &tls.Config{
+		RootCAs:    x509.NewCertPool(),
+		MinVersion: tls.VersionTLS12,
+	})
+	_, err := api.Get(context.Background(), "token", "abc")
+	if err == nil {
+		t.Fatal("Get succeeded with an untrusted CA")
+	}
+	if !isTLSVerificationError(err) {
+		t.Fatalf("error = %v, want a TLS verification error", err)
+	}
+	if IsTransient(err) {
+		t.Fatalf("untrusted CA classified as transient: %v", err)
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1 (no retry)", got)
+	}
+}
+
+func TestAPIDoesNotRetryAHostnameMismatch(t *testing.T) {
+	authority := newTestAuthority(t)
+	trust := NewTrust(authority.roots)
+	trust.HTTP.ServerName = "wrong.invalid"
+	api, connections := countingTLSAPI(t, authority, trust.HTTP)
+	_, err := api.Get(context.Background(), "token", "abc")
+	if err == nil {
+		t.Fatal("Get succeeded with a hostname mismatch")
+	}
+	if !isTLSVerificationError(err) {
+		t.Fatalf("error = %v, want a TLS verification error", err)
+	}
+	if IsTransient(err) {
+		t.Fatalf("hostname mismatch classified as transient: %v", err)
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1 (no retry)", got)
 	}
 }

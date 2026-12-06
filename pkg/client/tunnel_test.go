@@ -25,8 +25,8 @@ func TestRenewalDue(t *testing.T) {
 	}
 }
 
-// TestConnectErrorsNameTheStatus verifies that a bridge handshake returning 525
-// reports the Cloudflare message and status code.
+// TestConnectErrorsNameTheStatus 对齐上游 `connect_errors_name_the_status`：
+// bridge 握手返回 525 时按 Cloudflare 文案与状态码报错。
 func TestConnectErrorsNameTheStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(525)
@@ -77,5 +77,42 @@ func TestEndUsesOrderedDataQueue(t *testing.T) {
 	case message := <-control:
 		t.Fatalf("end used the bypass control queue: %s", message)
 	default:
+	}
+}
+
+func TestBridgeAttachTLSErrorsAreFatal(t *testing.T) {
+	authority := newTestAuthority(t)
+	server := authority.serveWebSocket(t)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name  string
+		trust *Trust
+	}{
+		{name: "untrusted CA", trust: NewTrust(x509.NewCertPool())},
+		{name: "hostname mismatch", trust: NewTrust(authority.roots)},
+	}
+	cases[1].trust.WebSocket.ServerName = "wrong.invalid"
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tunnel := &Tunnel{
+				api:      NewAPI(base, server.Client()),
+				trust:    testCase.trust,
+				proxies:  &ProxyConfig{},
+				identity: &Identity{ID: "demo", Token: "token"},
+			}
+			_, _, err := tunnel.attach(context.Background(), nil)
+			if err == nil {
+				t.Fatal("attach succeeded with a bad TLS configuration")
+			}
+			if !isTLSVerificationError(err) {
+				t.Fatalf("error = %v, want a TLS verification error", err)
+			}
+			if !fatalAttachError(err) {
+				t.Fatalf("TLS attach error is not fatal: %v", err)
+			}
+		})
 	}
 }
