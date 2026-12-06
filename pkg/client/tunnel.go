@@ -383,12 +383,7 @@ func (t *Tunnel) session(routes Routes) sessionEnd {
 		if t.ctx.Err() != nil {
 			return sessionEnd{kind: endShutdown}
 		}
-		var attach *AttachError
-		if errors.As(err, &attach) && protocol.IsFatalAttachError(attach.Code) {
-			return sessionEnd{kind: endFatal, err: err}
-		}
-		var invalidErr *InvalidError
-		if errors.As(err, &invalidErr) {
+		if fatalAttachError(err) {
 			return sessionEnd{kind: endFatal, err: err}
 		}
 		if attachCtx.Err() == context.DeadlineExceeded {
@@ -407,6 +402,21 @@ func (t *Tunnel) session(routes Routes) sessionEnd {
 	t.emit(Event{Kind: EventConnected, Session: attached.session, Routes: names})
 	t.markReady(nil)
 	return t.sessionLoop(socket, attached, routes)
+}
+
+// fatalAttachError reports whether an attach failure must stop the tunnel.
+// Certificate verification failures are configuration/security errors; retrying
+// them would loop forever and hide a wrong CA or hostname.
+func fatalAttachError(err error) bool {
+	var attach *AttachError
+	if errors.As(err, &attach) && protocol.IsFatalAttachError(attach.Code) {
+		return true
+	}
+	var invalidErr *InvalidError
+	if errors.As(err, &invalidErr) {
+		return true
+	}
+	return isTLSVerificationError(err)
 }
 
 // attachedSession is the state returned by attach.
@@ -441,7 +451,7 @@ func (t *Tunnel) attach(ctx context.Context, names []string) (*websocket.Conn, a
 		if errors.As(err, &invalidErr) {
 			return nil, attachedSession{}, invalidErr
 		}
-		return nil, attachedSession{}, &BridgeError{Message: err.Error()}
+		return nil, attachedSession{}, &BridgeError{Message: err.Error(), cause: err}
 	}
 	// A data frame is a 4-byte connID followed by a payload of at most 32 KiB; coder/websocket defaults to 32 KiB.
 	socket.SetReadLimit(int64(protocol.ConnIDSize + protocol.MaxPayloadSize))

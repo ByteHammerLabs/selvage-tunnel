@@ -4,6 +4,8 @@
 package client
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -56,11 +58,18 @@ type AttachError struct{ Code string }
 // Error formats the message as "bridge attach failed: {code}".
 func (e *AttachError) Error() string { return "bridge attach failed: " + e.Code }
 
-// BridgeError is a WebSocket session error.
-type BridgeError struct{ Message string }
+// BridgeError is a WebSocket session error. cause preserves the underlying
+// error chain for fatal classification; the rendered message is unchanged.
+type BridgeError struct {
+	Message string
+	cause   error
+}
 
 // Error formats the message as "bridge error: {message}".
 func (e *BridgeError) Error() string { return "bridge error: " + e.Message }
+
+// Unwrap exposes the underlying error to errors.Is / errors.As.
+func (e *BridgeError) Unwrap() error { return e.cause }
 
 // CertificateError is a certificate issuance failure.
 type CertificateError struct{ Reason string }
@@ -93,9 +102,37 @@ func ioError(context string, err error) error {
 	return &IOError{Context: context, Err: err}
 }
 
+// isTLSVerificationError reports whether err is a certificate verification
+// failure. Such failures are configuration/security errors: retrying them or
+// falling back to a cached certificate would hide the problem.
+func isTLSVerificationError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	if errors.As(err, &verification) {
+		return true
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthority) {
+		return true
+	}
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
+		return true
+	}
+	var invalid x509.CertificateInvalidError
+	if errors.As(err, &invalid) {
+		return true
+	}
+	var systemRoots x509.SystemRootsError
+	return errors.As(err, &systemRoots)
+}
+
 // IsTransient reports whether an error is an API retryable status or an HTTP
 // connection, timeout, or request-stage failure. Client.ensure uses it to decide whether a local certificate remains usable while the API is unreachable.
+// Certificate verification failures are fatal.
 func IsTransient(err error) bool {
+	if isTLSVerificationError(err) {
+		return false
+	}
 	var api *APIError
 	if errors.As(err, &api) {
 		return protocol.RetryableStatus(uint16(api.Status), protocol.RepeatIdempotent)

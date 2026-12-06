@@ -79,3 +79,40 @@ func TestEndUsesOrderedDataQueue(t *testing.T) {
 	default:
 	}
 }
+
+func TestBridgeAttachTLSErrorsAreFatal(t *testing.T) {
+	authority := newTestAuthority(t)
+	server := authority.serveWebSocket(t)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name  string
+		trust *Trust
+	}{
+		{name: "untrusted CA", trust: NewTrust(x509.NewCertPool())},
+		{name: "hostname mismatch", trust: NewTrust(authority.roots)},
+	}
+	cases[1].trust.WebSocket.ServerName = "wrong.invalid"
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tunnel := &Tunnel{
+				api:      NewAPI(base, server.Client()),
+				trust:    testCase.trust,
+				proxies:  &ProxyConfig{},
+				identity: &Identity{ID: "demo", Token: "token"},
+			}
+			_, _, err := tunnel.attach(context.Background(), nil)
+			if err == nil {
+				t.Fatal("attach succeeded with a bad TLS configuration")
+			}
+			if !isTLSVerificationError(err) {
+				t.Fatalf("error = %v, want a TLS verification error", err)
+			}
+			if !fatalAttachError(err) {
+				t.Fatalf("TLS attach error is not fatal: %v", err)
+			}
+		})
+	}
+}

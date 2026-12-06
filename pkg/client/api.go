@@ -133,6 +133,9 @@ func (a *API) send(ctx context.Context, repeat protocol.Repeat, build func() (*h
 // retryableError reports whether a request can be retried: idempotent requests
 // may retry connection, timeout, and request-stage failures; one-shot requests retry only failures before the connection is established.
 func retryableError(err error, repeat protocol.Repeat) bool {
+	if isTLSVerificationError(err) {
+		return false
+	}
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) {
 		return false

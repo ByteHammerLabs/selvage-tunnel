@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -166,5 +168,72 @@ func TestAPIRetriesIdempotentReadTimeout(t *testing.T) {
 	}
 	if got := transport.count.Load(); got != int64(protocol.Retries)+1 {
 		t.Fatalf("Get attempts = %d, want %d", got, int64(protocol.Retries)+1)
+	}
+}
+
+// countingTLSAPI starts an HTTPS API with the supplied client TLS config and
+// counts accepted TCP connections, including failed handshakes.
+func countingTLSAPI(t *testing.T, authority *testAuthority, clientConfig *tls.Config) (*API, *atomic.Int64) {
+	t.Helper()
+	var connections atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"id":"abc","hostname":"abc.example","state":"offline"}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{authority.certificate}, MinVersion: tls.VersionTLS12}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(base, &http.Client{Transport: &http.Transport{TLSClientConfig: clientConfig}})
+	api.SetRetryScale(1000)
+	return api, &connections
+}
+
+func TestAPIDoesNotRetryAnUntrustedCA(t *testing.T) {
+	authority := newTestAuthority(t)
+	api, connections := countingTLSAPI(t, authority, &tls.Config{
+		RootCAs:    x509.NewCertPool(),
+		MinVersion: tls.VersionTLS12,
+	})
+	_, err := api.Get(context.Background(), "token", "abc")
+	if err == nil {
+		t.Fatal("Get succeeded with an untrusted CA")
+	}
+	if !isTLSVerificationError(err) {
+		t.Fatalf("error = %v, want a TLS verification error", err)
+	}
+	if IsTransient(err) {
+		t.Fatalf("untrusted CA classified as transient: %v", err)
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1 (no retry)", got)
+	}
+}
+
+func TestAPIDoesNotRetryAHostnameMismatch(t *testing.T) {
+	authority := newTestAuthority(t)
+	trust := NewTrust(authority.roots)
+	trust.HTTP.ServerName = "wrong.invalid"
+	api, connections := countingTLSAPI(t, authority, trust.HTTP)
+	_, err := api.Get(context.Background(), "token", "abc")
+	if err == nil {
+		t.Fatal("Get succeeded with a hostname mismatch")
+	}
+	if !isTLSVerificationError(err) {
+		t.Fatalf("error = %v, want a TLS verification error", err)
+	}
+	if IsTransient(err) {
+		t.Fatalf("hostname mismatch classified as transient: %v", err)
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1 (no retry)", got)
 	}
 }

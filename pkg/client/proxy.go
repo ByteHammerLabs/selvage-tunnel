@@ -217,7 +217,7 @@ func (d *dialer) tunnel(ctx context.Context, proxy *url.URL, host string, port u
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = raw.Close()
-			return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err)}
+			return nil, &BridgeError{Message: fmt.Sprintf("proxy %s: %v", proxyAddress, err), cause: err}
 		}
 		stream = tlsConn
 	}
