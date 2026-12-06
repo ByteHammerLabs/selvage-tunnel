@@ -110,16 +110,21 @@ function backoff(attempt: number): number {
   return Math.round(base / 2 + Math.random() * (base / 2));
 }
 
-/** An unbounded async queue; `events` on a tunnel never drops an event. */
-class EventQueue implements AsyncIterable<ClientEvent> {
+/** A bounded async queue; a slow consumer drops the oldest event. */
+export class EventQueue implements AsyncIterable<ClientEvent> {
   private readonly values: ClientEvent[] = [];
+  constructor(private readonly limit = 1024) {}
   private readonly waiters: Array<(result: IteratorResult<ClientEvent>) => void> = [];
   private ended = false;
 
   push(value: ClientEvent): void {
     const waiter = this.waiters.shift();
-    if (waiter !== undefined) waiter({ value, done: false });
-    else this.values.push(value);
+    if (waiter !== undefined) {
+      waiter({ value, done: false });
+      return;
+    }
+    this.values.push(value);
+    while (this.values.length > this.limit) this.values.shift();
   }
 
   end(): void {

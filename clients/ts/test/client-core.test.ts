@@ -1,7 +1,7 @@
 import "reflect-metadata";
 import { strict as assert } from "node:assert";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Pkcs10CertificateRequest } from "@peculiar/x509";
@@ -15,7 +15,7 @@ interface FakeRequest {
   body: string;
 }
 
-function startFakeAPI(requests: FakeRequest[]): Promise<{ url: URL; close: () => Promise<void> }> {
+function startFakeAPI(requests: FakeRequest[], deleteStatus = 204): Promise<{ url: URL; close: () => Promise<void> }> {
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     let body = "";
     request.on("data", (chunk: Buffer) => { body += chunk.toString("utf8"); });
@@ -47,8 +47,12 @@ function startFakeAPI(requests: FakeRequest[]): Promise<{ url: URL; close: () =>
         return;
       }
       if (request.method === "DELETE" && request.url === "/api/tunnel/abc") {
-        response.statusCode = 204;
-        response.end();
+        if (deleteStatus === 204) {
+          response.statusCode = 204;
+          response.end();
+        } else {
+          write(deleteStatus, { _tag: "TunnelNotFoundError", message: "missing" });
+        }
         return;
       }
       write(404, { _tag: "TunnelNotFoundError", message: "missing" });
@@ -108,7 +112,7 @@ describe("storage", () => {
     });
     expect(await storage.loadPending("default")).toMatchObject({ id: "abc", csr: "CSR" });
     expect((await stat(join(root, "default"))).mode & 0o777).toBe(0o700);
-    expect((await stat(join(root, "default", "token"))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(root, "default", "pending-token"))).mode & 0o777).toBe(0o600);
     await storage.save("default", {
       id: "abc", hostname: "abc.selvage-tunnel.test", token: "token",
       privateKey: "KEY", certificate: "CERT", chain: "CHAIN",
@@ -120,6 +124,30 @@ describe("storage", () => {
     expect(await readFile(join(root, "default", "token"), "utf8")).toBe("token\n");
     await storage.remove("default");
     expect(await storage.load("default")).toBeNull();
+  });
+
+  it("keeps pending credentials separate from the active identity", async () => {
+    const root = await mkdtemp(join(tmpdir(), "selvage-tunnel-ts-pending-"));
+    cleanups.push(async () => { const { rm } = await import("node:fs/promises"); await rm(root, { recursive: true, force: true }); });
+    const storage = Storage.at(root);
+    await storage.save("default", {
+      id: "abc", hostname: "abc.selvage-tunnel.test", token: "old-token",
+      privateKey: "OLD-KEY", certificate: "OLD-CERT", chain: "OLD-CHAIN",
+      certificateExpiry: "2099-01-01T00:00:00.000Z",
+    });
+    await storage.savePending("default", {
+      id: "abc", hostname: "abc.selvage-tunnel.test", token: "new-token",
+      privateKey: "NEW-KEY", csr: "NEW-CSR",
+    });
+    expect(await storage.load("default")).toMatchObject({
+      token: "old-token", privateKey: "OLD-KEY", certificate: "OLD-CERT",
+    });
+    expect(await storage.loadPending("default")).toMatchObject({
+      token: "new-token", privateKey: "NEW-KEY", csr: "NEW-CSR",
+    });
+    const names = await readdir(join(root, "default"));
+    expect(names.some((name) => name.endsWith(".tmp"))).toBe(false);
+    expect(names).toContain("pending-private-key.pem");
   });
 });
 
@@ -137,6 +165,22 @@ describe("CSR", () => {
 });
 
 describe("Client", () => {
+  it("removes the local identity when the server already returned 404", async () => {
+    const fake = await startFakeAPI([], 404);
+    cleanups.push(fake.close);
+    const root = await mkdtemp(join(tmpdir(), "selvage-tunnel-ts-remove-"));
+    cleanups.push(async () => { const { rm } = await import("node:fs/promises"); await rm(root, { recursive: true, force: true }); });
+    const storage = Storage.at(root);
+    await storage.save("default", {
+      id: "abc", hostname: "abc.selvage-tunnel.test", token: "token",
+      privateKey: "KEY", certificate: "CERT", chain: "CHAIN",
+      certificateExpiry: "2099-01-01T00:00:00.000Z",
+    });
+    const client = new Client({ api: fake.url, storage });
+    await client.remove("default");
+    expect(await storage.load("default")).toBeNull();
+  });
+
   it("creates, provisions and persists an identity", async () => {
     const requests: FakeRequest[] = [];
     const fake = await startFakeAPI(requests);
