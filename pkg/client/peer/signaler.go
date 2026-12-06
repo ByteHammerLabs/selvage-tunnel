@@ -50,6 +50,7 @@ type signaler struct {
 	wire          protocol.Protocol
 	role          string
 	version       p2p.Version
+	private       bool
 	signalKey     [32]byte
 	direct        bool
 	relayEndpoint string
@@ -67,7 +68,7 @@ type signaler struct {
 	closeOnce sync.Once
 }
 
-func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code string, creator bool, transports []string, version p2p.Version) (*signaler, error) {
+func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code string, creator bool, transports []string, version p2p.Version, private bool) (*signaler, error) {
 	base := apiClient.API().Base()
 	if base == nil {
 		return nil, &client.NoAPIError{Message: apiClient.Brand().Render(apiClient.Brand().NoAPIError, client.Version)}
@@ -115,6 +116,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		Role:       role,
 		Transports: transports,
 		Client:     peerproto.Client{Version: client.Version},
+		Private:    private,
 	}); err != nil {
 		_ = conn.CloseNow()
 		return nil, fmt.Errorf("peer: join: %w", err)
@@ -165,6 +167,11 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		_ = conn.CloseNow()
 		return nil, fmt.Errorf("peer: server assigned role %q, want %q", joined.Role, role)
 	}
+	if private && !joined.Private {
+		_ = conn.CloseNow()
+		return nil, errors.New("peer: the other side or server does not support private mode")
+	}
+	signaler.private = joined.Private
 	signaler.direct = joinedHas(joined.Transports, p2p.TransportICEQUIC)
 	signaler.relayEndpoint = relay.Endpoint
 	signaler.relayToken = relay.Token
@@ -412,7 +419,7 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 		_ = conn.CloseNow()
 		return nil, fmt.Errorf("peer: relay selected subprotocol %q", conn.Subprotocol())
 	}
-	return newRelayConn(conn), nil
+	return newRelayConn(conn, s.private), nil
 }
 
 // signalKeyFor derives the v3 key from the separate secret, or the v2 key

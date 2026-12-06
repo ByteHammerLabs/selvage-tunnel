@@ -35,6 +35,7 @@ type peer struct {
 	id         string
 	role       string
 	transports []string
+	private    bool
 	conn       net.Conn
 	reader     *websocket.Reader
 	writer     *websocket.Writer
@@ -48,7 +49,7 @@ type peer struct {
 	closeOnce  sync.Once
 }
 
-func newPeer(conn net.Conn, reader *websocket.Reader, writer *websocket.Writer, role string, transports []string, queue int) (*peer, error) {
+func newPeer(conn net.Conn, reader *websocket.Reader, writer *websocket.Writer, role string, transports []string, private bool, queue int) (*peer, error) {
 	id, err := peerproto.NewPeerID()
 	if err != nil {
 		return nil, err
@@ -61,6 +62,7 @@ func newPeer(conn net.Conn, reader *websocket.Reader, writer *websocket.Writer, 
 		id:         id,
 		role:       role,
 		transports: append([]string(nil), transports...),
+		private:    private,
 		conn:       conn,
 		reader:     reader,
 		writer:     writer,

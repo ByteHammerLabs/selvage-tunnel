@@ -162,6 +162,24 @@ func TestPeerStdioRelay(t *testing.T) {
 	exchange(t, host, join)
 }
 
+func TestPeerStdioPrivateMode(t *testing.T) {
+	_, apiClient := newPeerServer(t)
+	code, err := peerclient.NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	host, join := pairWithConfig(t, code, peerclient.Config{
+		Client:       apiClient,
+		PrivateMode:  true,
+		DirectBudget: 10 * time.Second,
+	})
+	if host.Direct() || join.Direct() {
+		t.Fatalf("private mode path: host=%v join=%v", host.Direct(), join.Direct())
+	}
+	checkSAS(t, host, join)
+	exchange(t, host, join)
+}
+
 func TestPeerInvalidCode(t *testing.T) {
 	_, apiClient := newPeerServer(t)
 	_, err := peerclient.Join(context.Background(), peerclient.Config{Client: apiClient}, "not-a-code")

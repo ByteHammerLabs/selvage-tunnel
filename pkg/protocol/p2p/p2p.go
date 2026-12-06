@@ -108,6 +108,8 @@ type Join struct {
 	Role       string   `json:"role"`
 	Transports []string `json:"transports,omitempty"`
 	Client     Client   `json:"client,omitempty"`
+	// Private asks for fixed-cell relay padding. Both peers must request it.
+	Private bool `json:"private,omitempty"`
 	// Token is reserved; v1 ignores it. The room code is the capability.
 	Token string `json:"token,omitempty"`
 }
@@ -118,6 +120,8 @@ type Joined struct {
 	Peer       string   `json:"peer"`
 	Role       string   `json:"role"`
 	Transports []string `json:"transports,omitempty"`
+	// Private is true only when both peers requested fixed-cell padding.
+	Private bool `json:"private,omitempty"`
 }
 
 // Relay is the server's fallback endpoint and per-room token.

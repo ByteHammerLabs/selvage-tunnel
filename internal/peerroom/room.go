@@ -72,6 +72,7 @@ func (r *room) pair() {
 	r.pairSent = true
 	creator, joiner := r.creator, r.joiner
 	common := peerproto.CommonTransports(creator.transports, joiner.transports)
+	private := creator.private && joiner.private
 	r.mu.Unlock()
 
 	creatorJoined, err := json.Marshal(peerproto.Joined{
@@ -79,6 +80,7 @@ func (r *room) pair() {
 		Peer:       joiner.id,
 		Role:       peerproto.RoleCreator,
 		Transports: common,
+		Private:    private,
 	})
 	if err != nil {
 		r.close(1011, "internal error")
@@ -89,6 +91,7 @@ func (r *room) pair() {
 		Peer:       creator.id,
 		Role:       peerproto.RoleJoiner,
 		Transports: common,
+		Private:    private,
 	})
 	if err != nil {
 		r.close(1011, "internal error")
