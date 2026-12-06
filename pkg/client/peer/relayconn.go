@@ -2,7 +2,11 @@ package peer
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -20,16 +24,41 @@ import (
 // internal/p2p can run TLS over it. The server only forwards binary frames; a
 // text frame is ignored, and a normal close is reported as io.EOF.
 const (
-	privateCellSize    = peerproto.MaxRelayFrame
-	privateCellHeader  = 4
-	privateCellPayload = privateCellSize - privateCellHeader
-	privateCoverPeriod = 5 * time.Second
-	privateJitterMax   = 5 * time.Millisecond
+	privateCellSize      = peerproto.MaxRelayFrame
+	privateCellNonce     = 12
+	privateCellTag       = 16
+	privateCellPlaintext = privateCellSize - privateCellNonce - privateCellTag
+	privateCellHeader    = 4
+	privateCellPayload   = privateCellPlaintext - privateCellHeader
+	privateCoverPeriod   = 5 * time.Second
+	privateJitterMax     = 5 * time.Millisecond
 )
+
+const privateCellAAD = "p2p.private.cell.v2"
+
+func privateCellKey(signalKey [32]byte, label string) [32]byte {
+	base := hmac.New(sha256.New, signalKey[:])
+	base.Write([]byte(privateCellAAD))
+	key := hmac.New(sha256.New, base.Sum(nil))
+	key.Write([]byte(label))
+	var out [32]byte
+	copy(out[:], key.Sum(nil))
+	return out
+}
+
+// privateCellKeys derives per-direction keys shared by both peers.
+func privateCellKeys(signalKey [32]byte, creator bool) (send, recv [32]byte) {
+	if creator {
+		return privateCellKey(signalKey, "creator-send"), privateCellKey(signalKey, "joiner-send")
+	}
+	return privateCellKey(signalKey, "joiner-send"), privateCellKey(signalKey, "creator-send")
+}
 
 type relayConn struct {
 	conn      *websocket.Conn
 	private   bool
+	sendKey   [32]byte
+	recvKey   [32]byte
 	cover     chan struct{}
 	coverOnce sync.Once
 
@@ -41,8 +70,8 @@ type relayConn struct {
 	closed  bool
 }
 
-func newRelayConn(conn *websocket.Conn, private bool) *relayConn {
-	relay := &relayConn{conn: conn, private: private}
+func newRelayConn(conn *websocket.Conn, private bool, sendKey, recvKey [32]byte) *relayConn {
+	relay := &relayConn{conn: conn, private: private, sendKey: sendKey, recvKey: recvKey}
 	if private {
 		relay.cover = make(chan struct{})
 		go relay.coverLoop()
@@ -65,28 +94,60 @@ func (c *relayConn) coverLoop() {
 	}
 }
 
-func encodePrivateCell(payload []byte) ([]byte, error) {
+func encodePrivateCell(payload []byte, key [32]byte) ([]byte, error) {
 	if len(payload) > privateCellPayload {
 		return nil, errors.New("peer: private relay cell payload is too large")
 	}
-	frame := make([]byte, privateCellSize)
-	binary.BigEndian.PutUint32(frame[:privateCellHeader], uint32(len(payload)))
-	copy(frame[privateCellHeader:], payload)
-	if _, err := cryptorand.Read(frame[privateCellHeader+len(payload):]); err != nil {
+	plaintext := make([]byte, privateCellPlaintext)
+	binary.BigEndian.PutUint32(plaintext[:privateCellHeader], uint32(len(payload)))
+	copy(plaintext[privateCellHeader:], payload)
+	if _, err := cryptorand.Read(plaintext[privateCellHeader+len(payload):]); err != nil {
 		return nil, err
+	}
+	nonce := make([]byte, privateCellNonce)
+	if _, err := cryptorand.Read(nonce); err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	sealed := gcm.Seal(nil, nonce, plaintext, []byte(privateCellAAD))
+	frame := make([]byte, 0, privateCellSize)
+	frame = append(frame, nonce...)
+	frame = append(frame, sealed...)
+	if len(frame) != privateCellSize {
+		return nil, errors.New("peer: invalid private relay cell size")
 	}
 	return frame, nil
 }
 
-func decodePrivateCell(frame []byte) ([]byte, error) {
+func decodePrivateCell(frame []byte, key [32]byte) ([]byte, error) {
 	if len(frame) != privateCellSize {
 		return nil, errors.New("peer: invalid private relay cell size")
 	}
-	length := binary.BigEndian.Uint32(frame[:privateCellHeader])
+	nonce := frame[:privateCellNonce]
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	plaintext, err := gcm.Open(nil, nonce, frame[privateCellNonce:], []byte(privateCellAAD))
+	if err != nil {
+		return nil, errors.New("peer: private relay cell authentication failed")
+	}
+	length := binary.BigEndian.Uint32(plaintext[:privateCellHeader])
 	if length > privateCellPayload {
 		return nil, errors.New("peer: invalid private relay cell length")
 	}
-	return frame[privateCellHeader : privateCellHeader+int(length)], nil
+	return plaintext[privateCellHeader : privateCellHeader+int(length)], nil
 }
 
 func (c *relayConn) Read(buffer []byte) (int, error) {
@@ -104,7 +165,7 @@ func (c *relayConn) Read(buffer []byte) (int, error) {
 			continue
 		}
 		if c.private {
-			payload, err := decodePrivateCell(data)
+			payload, err := decodePrivateCell(data, c.recvKey)
 			if err != nil {
 				return 0, err
 			}
@@ -158,7 +219,7 @@ func (c *relayConn) Write(buffer []byte) (int, error) {
 
 // writeCell sends one fixed-size private relay cell.
 func (c *relayConn) writeCell(payload []byte) error {
-	frame, err := encodePrivateCell(payload)
+	frame, err := encodePrivateCell(payload, c.sendKey)
 	if err != nil {
 		return err
 	}

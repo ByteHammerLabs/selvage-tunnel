@@ -257,7 +257,7 @@ func (m *Manager) connect(ctx context.Context, version peerproto.Version, code s
 			return
 		}
 	}
-	peer, err := newPeer(conn, reader, writer, join.Role, join.Transports, join.Private, m.cfg.Queue)
+	peer, err := newPeer(conn, reader, writer, join.Role, join.Transports, join.Private, join.PrivateVersion, m.cfg.Queue)
 	if err != nil {
 		rejectWriter(conn, writer, peerproto.CodeInternal, "internal error", 1011)
 		return

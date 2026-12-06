@@ -75,13 +75,15 @@ func TestSignalerReads64KiBMessage(t *testing.T) {
 
 func TestSignalerPrivateModeNegotiation(t *testing.T) {
 	cases := []struct {
-		name        string
-		serverFlag  bool
-		wantPrivate bool
-		wantError   bool
+		name          string
+		serverFlag    bool
+		serverVersion int
+		wantPrivate   bool
+		wantError     bool
 	}{
-		{name: "accepted", serverFlag: true, wantPrivate: true},
+		{name: "accepted", serverFlag: true, serverVersion: peerproto.PrivateCellV2, wantPrivate: true},
 		{name: "old server", serverFlag: false, wantError: true},
+		{name: "v1 private", serverFlag: true, wantError: true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -105,11 +107,12 @@ func TestSignalerPrivateModeNegotiation(t *testing.T) {
 					return
 				}
 				joined, _ := json.Marshal(peerproto.Joined{
-					Type:       peerproto.TypeJoined,
-					Peer:       "peer",
-					Role:       peerproto.RoleCreator,
-					Transports: []string{},
-					Private:    testCase.serverFlag,
+					Type:           peerproto.TypeJoined,
+					Peer:           "peer",
+					Role:           peerproto.RoleCreator,
+					Transports:     []string{},
+					Private:        testCase.serverFlag,
+					PrivateVersion: testCase.serverVersion,
 				})
 				relay, _ := json.Marshal(peerproto.Relay{Type: peerproto.TypeRelay, Endpoint: "/api/peer/room/relay", Token: "token"})
 				if err := conn.Write(ctx, websocket.MessageText, joined); err != nil {
@@ -345,7 +348,12 @@ func TestPeerSignalingUsesAPIBasePath(t *testing.T) {
 		if _, _, err := conn.Read(ctx); err != nil {
 			return
 		}
-		joined, _ := json.Marshal(peerproto.Joined{Type: peerproto.TypeJoined, Peer: "peer", Role: peerproto.RoleCreator, Transports: []string{}})
+		joined, _ := json.Marshal(peerproto.Joined{
+			Type:       peerproto.TypeJoined,
+			Peer:       "peer",
+			Role:       peerproto.RoleCreator,
+			Transports: []string{},
+		})
 		relay, _ := json.Marshal(peerproto.Relay{Type: peerproto.TypeRelay, Endpoint: "/api/peer/room/relay", Token: "token"})
 		_ = conn.Write(ctx, websocket.MessageText, joined)
 		_ = conn.Write(ctx, websocket.MessageText, relay)
@@ -356,7 +364,11 @@ func TestPeerSignalingUsesAPIBasePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	apiClient := client.NewClient(client.ClientOptions{API: base, Storage: client.NewStorage(t.TempDir()), Brand: &brand})
+	apiClient := client.NewClient(client.ClientOptions{
+		API:     base,
+		Storage: client.NewStorage(t.TempDir()),
+		Brand:   &brand,
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	signaler, err := dialSignaler(ctx, apiClient, "room", "code", true, nil, p2p.VersionV2, false, nil)

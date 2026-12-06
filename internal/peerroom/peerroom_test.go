@@ -146,15 +146,18 @@ func mustDialV2(t *testing.T, server *httptest.Server, room string) *websocket.C
 
 func TestPrivateModeRequiresBothPeers(t *testing.T) {
 	cases := []struct {
-		name    string
-		creator bool
-		joiner  bool
-		want    bool
+		name           string
+		creator        bool
+		joiner         bool
+		creatorVersion int
+		joinerVersion  int
+		want           bool
 	}{
-		{name: "both", creator: true, joiner: true, want: true},
-		{name: "creator only", creator: true, joiner: false, want: false},
-		{name: "joiner only", creator: false, joiner: true, want: false},
+		{name: "both v2", creator: true, joiner: true, creatorVersion: peerproto.PrivateCellV2, joinerVersion: peerproto.PrivateCellV2, want: true},
+		{name: "creator only", creator: true, joiner: false, creatorVersion: peerproto.PrivateCellV2, want: false},
+		{name: "joiner only", creator: false, joiner: true, joinerVersion: peerproto.PrivateCellV2, want: false},
 		{name: "neither", creator: false, joiner: false, want: false},
+		{name: "version mismatch", creator: true, joiner: true, creatorVersion: peerproto.PrivateCellV2, want: false},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -165,8 +168,8 @@ func TestPrivateModeRequiresBothPeers(t *testing.T) {
 			}
 			creator := mustDialV2(t, server, code)
 			joiner := mustDialV2(t, server, code)
-			writeText(t, creator, peerproto.Join{Type: peerproto.TypeJoin, Role: peerproto.RoleCreator, Private: testCase.creator, Client: peerproto.Client{Version: "test"}})
-			writeText(t, joiner, peerproto.Join{Type: peerproto.TypeJoin, Role: peerproto.RoleJoiner, Private: testCase.joiner, Client: peerproto.Client{Version: "test"}})
+			writeText(t, creator, peerproto.Join{Type: peerproto.TypeJoin, Role: peerproto.RoleCreator, Private: testCase.creator, PrivateVersion: testCase.creatorVersion, Client: peerproto.Client{Version: "test"}})
+			writeText(t, joiner, peerproto.Join{Type: peerproto.TypeJoin, Role: peerproto.RoleJoiner, Private: testCase.joiner, PrivateVersion: testCase.joinerVersion, Client: peerproto.Client{Version: "test"}})
 			creatorJoined := readJSON[peerproto.Joined](t, creator)
 			joinerJoined := readJSON[peerproto.Joined](t, joiner)
 			if creatorJoined.Private != testCase.want || joinerJoined.Private != testCase.want {
@@ -350,7 +353,7 @@ func TestJoinSignalAndRelay(t *testing.T) {
 	relayA := mustDialRelay(t, server, creatorRelay)
 	relayB := mustDialRelay(t, server, joinerRelay)
 	// Signaling may detach once the relay is active; the room and relay must
-	// survive.
+	// survive (docs/P2P.md §2.1).
 	_ = creator.Close(websocket.StatusNormalClosure, "")
 	_ = joiner.Close(websocket.StatusNormalClosure, "")
 	payload := make([]byte, 1<<20)

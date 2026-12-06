@@ -1,10 +1,10 @@
-// Package p2p is the public wire contract for the strandtunnel peer mode
+// Package p2p is the public wire contract for the selvage-tunnel peer mode
 // (docs/P2P.md). It contains the shared wire types and the small v2 signaling
 // AEAD helpers; it does not import the ICE/QUIC transport or the server room
 // implementation.
 //
 // The v1 tunnel protocol is unchanged: these types live behind the separate
-// subprotocols "strandtunnel.p2p.v1" and "strandtunnel.p2p.relay.v1". The
+// subprotocols "selvage-tunnel.p2p.v1" and "selvage-tunnel.p2p.relay.v1". The
 // upstream names remain accepted as legacy aliases so old peers keep working.
 package p2p
 
@@ -79,6 +79,8 @@ const (
 	PairTimeout = 2 * time.Minute
 	// MaxLifetime is the maximum life of one room.
 	MaxLifetime = time.Hour
+	// PrivateCellV2 is the sealed-cell private mode version.
+	PrivateCellV2 = 2
 )
 
 // Error codes carried by PeerError.Code.
@@ -111,6 +113,8 @@ type Join struct {
 	Client     Client   `json:"client,omitempty"`
 	// Private asks for fixed-cell relay padding. Both peers must request it.
 	Private bool `json:"private,omitempty"`
+	// PrivateVersion is the requested private cell format; v2 is sealed.
+	PrivateVersion int `json:"private_version,omitempty"`
 	// Token is reserved; v1 ignores it. The room code is the capability.
 	Token string `json:"token,omitempty"`
 }
@@ -121,8 +125,10 @@ type Joined struct {
 	Peer       string   `json:"peer"`
 	Role       string   `json:"role"`
 	Transports []string `json:"transports,omitempty"`
-	// Private is true only when both peers requested fixed-cell padding.
+	// Private is true only when both peers requested the same private version.
 	Private bool `json:"private,omitempty"`
+	// PrivateVersion is the agreed private cell format (2 = sealed).
+	PrivateVersion int `json:"private_version,omitempty"`
 }
 
 // Relay is the server's fallback endpoint and per-room token.
