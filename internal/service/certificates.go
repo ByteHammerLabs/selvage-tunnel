@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/analytics"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
@@ -18,6 +19,28 @@ func (s *Service) UpdateCertificate(
 	tunnelID string,
 	certificateID string,
 	input protocol.CertificateState,
+) (bool, error) {
+	return s.updateCertificate(ctx, tunnelID, certificateID, input, "")
+}
+
+// UpdateCertificateOwned is the job-runner variant: the tunnel update is
+// committed only while owner still holds the certificate job lease.
+func (s *Service) UpdateCertificateOwned(
+	ctx context.Context,
+	tunnelID string,
+	certificateID string,
+	owner string,
+	input protocol.CertificateState,
+) (bool, error) {
+	return s.updateCertificate(ctx, tunnelID, certificateID, input, owner)
+}
+
+func (s *Service) updateCertificate(
+	ctx context.Context,
+	tunnelID string,
+	certificateID string,
+	input protocol.CertificateState,
+	owner string,
 ) (bool, error) {
 	entry := s.Entry(tunnelID)
 	state, err := s.LockFresh(ctx, entry)
@@ -45,7 +68,7 @@ func (s *Service) UpdateCertificate(
 				State: input,
 			}
 			renewed.Renewal = nil
-			if err := s.save(ctx, state, renewed); err != nil {
+			if err := s.saveCertificate(ctx, state, renewed, certificateID, owner); err != nil {
 				return false, err
 			}
 			s.announce("certificate_changed", tunnelID)
@@ -69,7 +92,7 @@ func (s *Service) UpdateCertificate(
 			})
 			cleared := current
 			cleared.Renewal = nil
-			if err := s.save(ctx, state, cleared); err != nil {
+			if err := s.saveCertificate(ctx, state, cleared, certificateID, owner); err != nil {
 				return false, err
 			}
 			if err := s.setAlarm(ctx, tunnelID, pointer(now+RenewalRetryMS)); err != nil {
@@ -84,7 +107,7 @@ func (s *Service) UpdateCertificate(
 	}
 	updated := current
 	updated.Certificate = &protocol.CertificateInfo{ID: certificateID, State: input}
-	if err := s.save(ctx, state, updated); err != nil {
+	if err := s.saveCertificate(ctx, state, updated, certificateID, owner); err != nil {
 		return false, err
 	}
 	if input.Type == protocol.CertificateReady {
@@ -117,6 +140,24 @@ func (s *Service) UpdateCertificate(
 		}
 	}
 	return true, nil
+}
+
+func (s *Service) saveCertificate(ctx context.Context, state *EntryState, rec record.StoredTunnel, certificateID, owner string) error {
+	if owner == "" {
+		return s.save(ctx, state, rec)
+	}
+	revision, err := s.Store.SaveTunnelOwned(ctx, &rec, state.revision, s.Now(), certificateID, owner)
+	if err != nil {
+		if errors.Is(err, store.ErrLeaseLost) || errors.Is(err, store.ErrConflict) {
+			state.loaded = false
+			state.record = nil
+			state.revision = 0
+		}
+		return err
+	}
+	state.revision = revision
+	state.record = &rec
+	return nil
 }
 
 // WantsCertificate reports whether the tunnel is still waiting for this certificate: it exists, is not deleted,

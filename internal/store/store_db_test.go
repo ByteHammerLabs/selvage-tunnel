@@ -424,6 +424,24 @@ func TestJobsAreLeasedToOneOwner(t *testing.T) {
 	if err != nil || len(taken) != 1 {
 		t.Fatalf("claim_due_jobs of an expired lease = (%v, %v), want one job", taken, err)
 	}
+	tunnel := testRecord("abcdefghijkl")
+	if revision, err := store.SaveTunnel(ctx, &tunnel, 0, 1); err != nil || revision != 1 {
+		t.Fatalf("save_tunnel = (%d, %v), want (1, nil)", revision, err)
+	}
+	changed := tunnel
+	changed.State = protocol.TunnelOnline
+	if _, err := store.SaveTunnelOwned(ctx, &changed, 1, 1_001, "cert_1", owner); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("save_tunnel_owned by the old holder = %v, want ErrLeaseLost", err)
+	}
+	if loaded, err := store.Tunnel(ctx, "abcdefghijkl"); err != nil || loaded.Record.State != protocol.TunnelOffline {
+		t.Fatalf("record after a rejected owned save = (%+v, %v), want the old state", loaded, err)
+	}
+	if _, err := store.SaveTunnelOwned(ctx, &changed, 1, 1_002, "cert_1", other); err != nil {
+		t.Fatalf("save_tunnel_owned by the new holder: %v", err)
+	}
+	if loaded, err := store.Tunnel(ctx, "abcdefghijkl"); err != nil || loaded.Record.State != protocol.TunnelOnline {
+		t.Fatalf("record after an accepted owned save = (%+v, %v), want online", loaded, err)
+	}
 	if retried, err := store.RetryJob(ctx, "cert_1", owner, 1, 0, "x", 40); err != nil || retried {
 		t.Fatalf("retry_job by the old holder = (%v, %v), want (false, nil)", retried, err)
 	}
