@@ -281,3 +281,25 @@ func TestPairingTranscriptV3BindsNameplate(t *testing.T) {
 		t.Fatal("v3 transcript ignored the nameplate")
 	}
 }
+
+func TestRelayCandidatesFallbackAfterTLSFailure(t *testing.T) {
+	badA, badB := net.Pipe()
+	_ = badA.Close()
+	_ = badB.Close()
+	goodA, goodB := net.Pipe()
+	cfgA := v2Config(t, badA)
+	cfgB := v2Config(t, badB)
+	cfgA.RelayCandidates = []RelayDialer{func(context.Context) (net.Conn, error) { return goodA, nil }}
+	cfgB.RelayCandidates = []RelayDialer{func(context.Context) (net.Conn, error) { return goodB, nil }}
+	cfgB.Secret = cfgA.Secret
+	cfgB.RoomID = cfgA.RoomID
+	a, b := openRelayPair(t, cfgA, cfgB)
+	if a.err != nil || b.err != nil {
+		t.Fatalf("relay candidate fallback: controlling=%v acceptor=%v", a.err, b.err)
+	}
+	defer func() { _ = a.stream.Close() }()
+	defer func() { _ = b.stream.Close() }()
+	if a.sas == "" || a.sas != b.sas {
+		t.Fatalf("SAS mismatch: %q/%q", a.sas, b.sas)
+	}
+}

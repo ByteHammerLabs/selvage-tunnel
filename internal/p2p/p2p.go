@@ -96,7 +96,9 @@ type RelayDialer func(ctx context.Context) (net.Conn, error)
 type Config struct {
 	Signal Signaler
 	Relay  RelayDialer
-	Secret []byte
+	// RelayCandidates are tried after Relay when TLS/relay authentication fails.
+	RelayCandidates []RelayDialer
+	Secret          []byte
 	// URLs are the STUN/TURN servers. STUN is required for NAT traversal;
 	// TURN is optional and is not a hard dependency.
 	URLs []*stun.URI
