@@ -44,6 +44,9 @@ type Config struct {
 	// Both peers exchange it out of band, so a code-leaking control plane
 	// cannot silently impersonate a peer.
 	ExpectedSAS string
+	// ExpectedIdentity, when non-empty, requires the peer's Ed25519 identity
+	// fingerprint to match. TOFU pins a first-seen identity otherwise.
+	ExpectedIdentity string
 	// net is a test/lab-only transport.Net hook; production CLI users cannot
 	// set it because it is unexported.
 	net transport.Net
@@ -123,19 +126,36 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	}
 	relay := func(ctx context.Context) (net.Conn, error) { return signaler.dialRelay(ctx) }
 	transport := p2p.NewICEQUIC()
+	var identity *peerproto.Identity
+	var trust *peerproto.TrustStore
+	if version == p2p.VersionV3 {
+		identity, err = LoadIdentity(cfg.Client)
+		if err != nil {
+			signaler.Close()
+			return nil, fmt.Errorf("peer: loading identity: %w", err)
+		}
+		trust, err = LoadTrust(cfg.Client)
+		if err != nil {
+			signaler.Close()
+			return nil, fmt.Errorf("peer: loading trust: %w", err)
+		}
+	}
 	config := p2p.Config{
-		Signal:       signaler,
-		Relay:        relay,
-		Secret:       []byte(secret),
-		URLs:         urls,
-		DirectBudget: cfg.DirectBudget,
-		PortMin:      cfg.PortMin,
-		PortMax:      cfg.PortMax,
-		Net:          cfg.net,
-		Version:      version,
-		RoomID:       roomID,
-		ALPN:         alpn,
-		SASDomain:    sasDomain,
+		Signal:           signaler,
+		Relay:            relay,
+		Secret:           []byte(secret),
+		URLs:             urls,
+		DirectBudget:     cfg.DirectBudget,
+		PortMin:          cfg.PortMin,
+		PortMax:          cfg.PortMax,
+		Net:              cfg.net,
+		Version:          version,
+		RoomID:           roomID,
+		Identity:         identity,
+		Trust:            trust,
+		ExpectedIdentity: cfg.ExpectedIdentity,
+		ALPN:             alpn,
+		SASDomain:        sasDomain,
 	}
 	var inner *p2p.Session
 	if creator {
@@ -210,6 +230,9 @@ func (s *Session) Direct() bool {
 
 // SAS returns the six-digit short authentication string.
 func (s *Session) SAS() string { return s.inner.SAS() }
+
+// PeerIdentity returns the verified peer Ed25519 fingerprint, or "" for v1/v2.
+func (s *Session) PeerIdentity() string { return s.inner.PeerIdentity() }
 
 // CloseWrite half-closes the sending side through the session frame layer.
 func (s *Session) CloseWrite() error {

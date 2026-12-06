@@ -31,7 +31,7 @@ func newPeerServer(t *testing.T) (*httptest.Server, *client.Client) {
 	if err != nil {
 		t.Fatalf("parse test server URL: %v", err)
 	}
-	return server, client.NewClient(client.ClientOptions{API: base})
+	return server, client.NewClient(client.ClientOptions{API: base, Storage: client.NewStorage(t.TempDir())})
 }
 
 func pair(t *testing.T, transports []string) (*peerclient.Session, *peerclient.Session) {
@@ -57,6 +57,14 @@ func pairCode(t *testing.T, apiClient *client.Client, code string, transports []
 
 func pairWithConfig(t *testing.T, code string, config peerclient.Config) (*peerclient.Session, *peerclient.Session) {
 	t.Helper()
+	brand := config.Client.Brand()
+	joinClient := client.NewClient(client.ClientOptions{
+		API:     config.Client.API().Base(),
+		Storage: client.NewStorage(t.TempDir()),
+		Brand:   &brand,
+	})
+	joinConfig := config
+	joinConfig.Client = joinClient
 	type result struct {
 		session *peerclient.Session
 		err     error
@@ -66,7 +74,7 @@ func pairWithConfig(t *testing.T, code string, config peerclient.Config) (*peerc
 		session, err := peerclient.Host(context.Background(), config, code)
 		hostCh <- result{session: session, err: err}
 	}()
-	join, joinErr := peerclient.Join(context.Background(), config, code)
+	join, joinErr := peerclient.Join(context.Background(), joinConfig, code)
 	host := <-hostCh
 	if host.err != nil || joinErr != nil {
 		if host.session != nil {
@@ -237,7 +245,7 @@ func newRecordedPeerServer(t *testing.T) (*httptest.Server, *client.Client, *pee
 	if err != nil {
 		t.Fatalf("parse test server URL: %v", err)
 	}
-	return server, client.NewClient(client.ClientOptions{API: base}), recorder
+	return server, client.NewClient(client.ClientOptions{API: base, Storage: client.NewStorage(t.TempDir())}), recorder
 }
 
 func TestPeerV2DoesNotLeakCode(t *testing.T) {

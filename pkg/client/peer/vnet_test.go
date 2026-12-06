@@ -130,7 +130,7 @@ func newVNetServer(t *testing.T) (*httptest.Server, *client.Client) {
 	if err != nil {
 		t.Fatalf("parse server URL: %v", err)
 	}
-	return server, client.NewClient(client.ClientOptions{API: base})
+	return server, client.NewClient(client.ClientOptions{API: base, Storage: client.NewStorage(t.TempDir())})
 }
 
 func vnetPair(t *testing.T, apiClient *client.Client, lab *vnetLab, transports []string, budget time.Duration) (*Session, *Session) {
@@ -146,8 +146,14 @@ func vnetPair(t *testing.T, apiClient *client.Client, lab *vnetLab, transports [
 		DirectBudget: budget,
 		net:          lab.netA,
 	}
+	brand := apiClient.Brand()
+	joinClient := client.NewClient(client.ClientOptions{
+		API:     apiClient.API().Base(),
+		Storage: client.NewStorage(t.TempDir()),
+		Brand:   &brand,
+	})
 	joinConfig := Config{
-		Client:       apiClient,
+		Client:       joinClient,
 		STUN:         []string{lab.stun.String()},
 		Transports:   transports,
 		DirectBudget: budget,
