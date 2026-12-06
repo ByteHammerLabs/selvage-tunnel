@@ -240,6 +240,27 @@ func Build(cfg config.Config, clk clock.Clock) (*Server, error) {
 }
 
 // WithStore assembles the layers in their dependency order.
+// peerRoomConfig applies optional peerroom limits from the brand environment.
+// A negative PEER_MAX_CONNECTIONS_PER_IP disables the per-IP quota.
+func peerRoomConfig(brand protocol.Brand) (peerroom.Config, error) {
+	cfg := peerroom.DefaultConfig()
+	if raw, ok := os.LookupEnv(brand.Env("PEER_MAX_CONNECTIONS_PER_IP")); ok && raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < -1 {
+			return peerroom.Config{}, fmt.Errorf("invalid %s: %q", brand.Env("PEER_MAX_CONNECTIONS_PER_IP"), raw)
+		}
+		cfg.MaxConnectionsPerIP = parsed
+	}
+	if raw, ok := os.LookupEnv(brand.Env("PEER_MAX_LIFETIME_MS")); ok && raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || parsed == 0 {
+			return peerroom.Config{}, fmt.Errorf("invalid %s: %q", brand.Env("PEER_MAX_LIFETIME_MS"), raw)
+		}
+		cfg.MaxLifetime = time.Duration(parsed) * time.Millisecond
+	}
+	return cfg, nil
+}
+
 func WithStore(cfg config.Config, clk clock.Clock, st store.Store) (*Server, error) {
 	metrics.Configure(cfg.MetricsPrefix, cfg.MetricsRuntimeName, cfg.MetricsRuntimeHelp)
 	httpClient, err := newHTTPClient(cfg.ACMECABundle, cfg.Brand)
@@ -382,7 +403,11 @@ func WithStore(cfg config.Config, clk clock.Clock, st store.Store) (*Server, err
 	}
 
 	app.Bridge = bridge.Runner{}
-	peerRooms := peerroom.NewManager(peerroom.DefaultConfig())
+	peerCfg, err := peerRoomConfig(cfg.Brand)
+	if err != nil {
+		return nil, err
+	}
+	peerRooms := peerroom.NewManager(peerCfg)
 	app.Peer = peerRooms
 
 	return &Server{

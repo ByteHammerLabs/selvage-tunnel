@@ -86,7 +86,7 @@ func (c Config) withDefaults() Config {
 	if c.MaxUsed <= 0 {
 		c.MaxUsed = 4096
 	}
-	if c.MaxConnectionsPerIP <= 0 {
+	if c.MaxConnectionsPerIP == 0 {
 		c.MaxConnectionsPerIP = 64
 	}
 	return c
