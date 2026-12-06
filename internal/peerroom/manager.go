@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -135,8 +136,19 @@ func remoteIP(conn net.Conn) string {
 	return host
 }
 
+func quotaIP(conn net.Conn, source netip.Addr) string {
+	if source.IsValid() {
+		return source.Unmap().String()
+	}
+	return remoteIP(conn)
+}
+
 func (m *Manager) acquireIP(conn net.Conn) bool {
-	ip := remoteIP(conn)
+	return m.acquireIPFor(conn, netip.Addr{})
+}
+
+func (m *Manager) acquireIPFor(conn net.Conn, source netip.Addr) bool {
+	ip := quotaIP(conn, source)
 	if ip == "" {
 		return true
 	}
@@ -153,7 +165,11 @@ func (m *Manager) acquireIP(conn net.Conn) bool {
 }
 
 func (m *Manager) releaseIP(conn net.Conn) {
-	ip := remoteIP(conn)
+	m.releaseIPFor(conn, netip.Addr{})
+}
+
+func (m *Manager) releaseIPFor(conn net.Conn, source netip.Addr) {
+	ip := quotaIP(conn, source)
 	if ip == "" {
 		return
 	}
@@ -168,11 +184,20 @@ func (m *Manager) releaseIP(conn net.Conn) {
 
 // Connect runs one signaling WebSocket from the first join through close.
 func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code string, conn net.Conn) {
-	if !m.acquireIP(conn) {
+	m.connect(ctx, version, code, conn, netip.Addr{})
+}
+
+// ConnectWithSource is Connect with a trusted client address from the API layer.
+func (m *Manager) ConnectWithSource(ctx context.Context, version peerproto.Version, code string, conn net.Conn, source netip.Addr) {
+	m.connect(ctx, version, code, conn, source)
+}
+
+func (m *Manager) connect(ctx context.Context, version peerproto.Version, code string, conn net.Conn, source netip.Addr) {
+	if !m.acquireIPFor(conn, source) {
 		reject(conn, peerproto.CodeTooManyConnections, "too many connections from this address", 1013)
 		return
 	}
-	defer m.releaseIP(conn)
+	defer m.releaseIPFor(conn, source)
 	if !validVersion(version) {
 		reject(conn, peerproto.CodeInvalidJoin, "invalid protocol version", 1008)
 		return
@@ -252,11 +277,20 @@ func (m *Manager) Connect(ctx context.Context, version peerproto.Version, code s
 // Relay runs one side of the paired byte relay after the API has upgraded the
 // WebSocket. The token is revalidated here to close the race with ValidRelay.
 func (m *Manager) Relay(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn) {
-	if !m.acquireIP(conn) {
+	m.relay(ctx, version, code, token, conn, netip.Addr{})
+}
+
+// RelayWithSource is Relay with a trusted client address from the API layer.
+func (m *Manager) RelayWithSource(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn, source netip.Addr) {
+	m.relay(ctx, version, code, token, conn, source)
+}
+
+func (m *Manager) relay(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn, source netip.Addr) {
+	if !m.acquireIPFor(conn, source) {
 		reject(conn, peerproto.CodeTooManyConnections, "too many connections from this address", 1013)
 		return
 	}
-	defer m.releaseIP(conn)
+	defer m.releaseIPFor(conn, source)
 	if !validVersion(version) || !validRoom(version, code) || !m.ValidRelay(version, code, token) {
 		reject(conn, peerproto.CodeInvalidRelay, "invalid relay token", 1008)
 		return
