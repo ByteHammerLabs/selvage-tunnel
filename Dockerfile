@@ -12,8 +12,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/selvage-tunnel-server ./cmd/selvage-tunnel-server \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/selvage-tunnel ./cmd/selvage-tunnel
+RUN CGO_ENABLED=0 go build -trimpath \
+      -ldflags="-s -w -X github.com/ByteHammerLabs/selvage-tunnel/internal/server.Version=${VERSION} -X github.com/ByteHammerLabs/selvage-tunnel/pkg/client.Version=${VERSION}" \
+      -o /out/selvage-tunnel-server ./cmd/selvage-tunnel-server \
+ && CGO_ENABLED=0 go build -trimpath \
+      -ldflags="-s -w -X github.com/ByteHammerLabs/selvage-tunnel/internal/server.Version=${VERSION} -X github.com/ByteHammerLabs/selvage-tunnel/pkg/client.Version=${VERSION}" \
+      -o /out/selvage-tunnel ./cmd/selvage-tunnel
 
 FROM ${RUNTIME_IMAGE}
 RUN apk add --no-cache ca-certificates tzdata \
