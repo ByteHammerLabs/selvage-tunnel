@@ -574,8 +574,11 @@ func relayPoolTarget(base *url.URL, value, endpoint string) (string, error) {
 		default:
 			return "", fmt.Errorf("peer: unsupported relay URL scheme %q", target.Scheme)
 		}
-		if target.Host == "" {
+		if target.Hostname() == "" {
 			return "", errors.New("peer: relay URL has no host")
+		}
+		if target.User != nil {
+			return "", errors.New("peer: relay URL must not contain userinfo")
 		}
 	} else {
 		if base == nil {
@@ -597,6 +600,12 @@ func relayPoolTarget(base *url.URL, value, endpoint string) (string, error) {
 			}
 		default:
 			return "", fmt.Errorf("peer: unsupported relay URL scheme %q", target.Scheme)
+		}
+		if target.Hostname() == "" {
+			return "", errors.New("peer: relay URL has no host")
+		}
+		if target.User != nil {
+			return "", errors.New("peer: relay URL must not contain userinfo")
 		}
 	}
 	appendURLPath(&target, endpoint)
