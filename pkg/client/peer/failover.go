@@ -253,6 +253,7 @@ type failover struct {
 	finAcked    atomic.Bool
 	writeNotify chan struct{}
 	ackNotify   chan struct{}
+	sendNotify  chan struct{}
 
 	readCh  chan readEvent
 	readMu  sync.Mutex
@@ -301,6 +302,7 @@ func newFailover(direct, relay p2p.Stream, config failoverConfig) (*failover, er
 		closeCh:     make(chan struct{}),
 		writeNotify: make(chan struct{}, 1),
 		ackNotify:   make(chan struct{}, 1),
+		sendNotify:  make(chan struct{}, 1),
 	}
 	f.lastAck.Store(time.Now().UnixNano())
 	for _, path := range f.paths {
@@ -341,17 +343,26 @@ func (f *failover) readPath(path *failoverPath) {
 }
 
 func (f *failover) handleFrame(path *failoverPath, frame failoverFrame) {
-	f.followPeerPath(path)
+	// Standby keepalive pings/pongs must not be mistaken for a peer failover:
+	// only data/ack/fin frames prove the peer moved its active path.
+	if frame.kind != framePing && frame.kind != framePong {
+		f.followPeerPath(path)
+	}
+	active := f.paths[int(f.active.Load())] == path
 	switch frame.kind {
 	case frameData, frameFin:
 		f.handleData(path, frame)
 	case frameAck:
-		f.lastAck.Store(time.Now().UnixNano())
+		if active {
+			f.lastAck.Store(time.Now().UnixNano())
+		}
 		f.acknowledge(frame.seq)
 	case framePing:
 		f.sendControl(path, encodeFailoverFrame(framePong, 0, nil))
 	case framePong:
-		f.lastAck.Store(time.Now().UnixNano())
+		if active {
+			f.lastAck.Store(time.Now().UnixNano())
+		}
 	default:
 		f.pathFailed(path)
 	}
@@ -455,13 +466,21 @@ func (f *failover) sendControl(path *failoverPath, frame []byte) {
 
 func (f *failover) acknowledge(ack uint64) {
 	f.sendMu.Lock()
+	released := false
 	for seq := range f.sendQueue {
 		if seq <= ack {
 			delete(f.sendQueue, seq)
+			released = true
 		}
 	}
 	finSeq := f.finSeq
 	f.sendMu.Unlock()
+	if released {
+		select {
+		case f.sendNotify <- struct{}{}:
+		default:
+		}
+	}
 	if finSeq != 0 && ack >= finSeq && !f.finAcked.Swap(true) {
 		select {
 		case f.ackNotify <- struct{}{}:
@@ -585,16 +604,12 @@ func (f *failover) heartbeatLoop() {
 					return
 				}
 			}
-			active := int(f.active.Load())
-			path := f.paths[active]
-			if path.dead.Load() {
-				f.switchActive()
-				if f.fatalError() != nil {
-					return
+			for _, path := range f.paths {
+				if path.dead.Load() {
+					continue
 				}
-				path = f.paths[int(f.active.Load())]
+				_ = path.enqueueControl(encodeFailoverFrame(framePing, 0, nil))
 			}
-			_ = path.enqueueControl(encodeFailoverFrame(framePing, 0, nil))
 		case <-f.closeCh:
 			return
 		}
@@ -613,18 +628,24 @@ func (f *failover) Write(buffer []byte) (int, error) {
 	if err := f.fatalError(); err != nil {
 		return 0, err
 	}
+	need := (len(buffer) + f.cfg.frameSize - 1) / f.cfg.frameSize
+	if need > f.cfg.maxOutstanding {
+		return 0, errSendQueueFull
+	}
 	f.sendMu.Lock()
 	if f.finSent {
 		f.sendMu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
-	frames := make([][]byte, 0, (len(buffer)+f.cfg.frameSize-1)/f.cfg.frameSize)
+	// Preflight the whole batch so a full window cannot leave unsent frames
+	// (and consumed sequence numbers) behind.
+	if len(f.sendQueue)+need > f.cfg.maxOutstanding {
+		f.sendMu.Unlock()
+		return 0, errSendQueueFull
+	}
+	frames := make([][]byte, 0, need)
 	remaining := buffer
 	for len(remaining) > 0 {
-		if len(f.sendQueue) >= f.cfg.maxOutstanding {
-			f.sendMu.Unlock()
-			return 0, errSendQueueFull
-		}
 		size := len(remaining)
 		if size > f.cfg.frameSize {
 			size = f.cfg.frameSize
@@ -658,21 +679,54 @@ func (f *failover) CloseWrite() error {
 		f.sendMu.Unlock()
 		return nil
 	}
-	if len(f.sendQueue) >= f.cfg.maxOutstanding {
-		f.sendMu.Unlock()
-		return errSendQueueFull
-	}
-	f.finSent = true
-	seq := f.nextSeq
-	f.nextSeq++
-	f.finSeq = seq
-	frame := encodeFailoverFrame(frameFin, seq, nil)
-	f.sendQueue[seq] = frame
 	f.sendMu.Unlock()
+	frame, err := f.enqueueFin()
+	if err != nil {
+		return err
+	}
+	if frame == nil {
+		return nil
+	}
 	if err := f.sendFrame(frame); err != nil {
 		return err
 	}
 	return f.waitFinAck()
+}
+
+// enqueueFin waits for one free send-window slot, then queues the fin. Closing
+// the session while waiting unblocks the caller without losing accepted data.
+func (f *failover) enqueueFin() ([]byte, error) {
+	for {
+		select {
+		case <-f.closeCh:
+			return nil, io.ErrClosedPipe
+		default:
+		}
+		if err := f.fatalError(); err != nil {
+			return nil, err
+		}
+		f.sendMu.Lock()
+		if f.finSent {
+			f.sendMu.Unlock()
+			return nil, nil
+		}
+		if len(f.sendQueue) < f.cfg.maxOutstanding {
+			f.finSent = true
+			seq := f.nextSeq
+			f.nextSeq++
+			f.finSeq = seq
+			frame := encodeFailoverFrame(frameFin, seq, nil)
+			f.sendQueue[seq] = frame
+			f.sendMu.Unlock()
+			return frame, nil
+		}
+		f.sendMu.Unlock()
+		select {
+		case <-f.sendNotify:
+		case <-f.closeCh:
+			return nil, io.ErrClosedPipe
+		}
+	}
 }
 
 // waitFinAck keeps the transport open until the peer acknowledges the fin.

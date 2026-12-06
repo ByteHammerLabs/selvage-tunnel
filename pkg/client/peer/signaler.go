@@ -93,6 +93,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		_ = conn.CloseNow()
 		return nil, fmt.Errorf("peer: signaling selected subprotocol %q", conn.Subprotocol())
 	}
+	conn.SetReadLimit(int64(peerproto.MaxSignalMessage))
 	role := peerproto.RoleJoiner
 	if creator {
 		role = peerproto.RoleCreator

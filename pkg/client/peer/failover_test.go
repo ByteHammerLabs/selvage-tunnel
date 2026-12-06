@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -392,5 +393,133 @@ func TestFailoverSendQueueLimit(t *testing.T) {
 	}
 	if _, err := first.Write(buffer); err != errSendQueueFull {
 		t.Fatalf("second write = %v, want %v", err, errSendQueueFull)
+	}
+	first.sendMu.Lock()
+	queued := len(first.sendQueue)
+	first.sendMu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queued frames = %d, want 1 (failed write must not enqueue)", queued)
+	}
+}
+
+func TestFailoverSendQueuePreflight(t *testing.T) {
+	direct := newBlackholeStream()
+	config := testConfig()
+	config.maxOutstanding = 2
+	first, err := newFailover(direct, nil, config)
+	if err != nil {
+		t.Fatalf("failover: %v", err)
+	}
+	defer func() { _ = first.Close() }()
+	if _, err := first.Write(make([]byte, 3*maxFrameData)); err != errSendQueueFull {
+		t.Fatalf("write = %v, want %v", err, errSendQueueFull)
+	}
+	first.sendMu.Lock()
+	queued := len(first.sendQueue)
+	next := first.nextSeq
+	first.sendMu.Unlock()
+	if queued != 0 || next != 1 {
+		t.Fatalf("queue/nextSeq = %d/%d, want 0/1", queued, next)
+	}
+}
+
+func TestFailoverCloseWriteWaitsForWindow(t *testing.T) {
+	direct := newBlackholeStream()
+	config := testConfig()
+	config.maxOutstanding = 1
+	first, err := newFailover(direct, nil, config)
+	if err != nil {
+		t.Fatalf("failover: %v", err)
+	}
+	defer func() { _ = first.Close() }()
+	if _, err := first.Write(make([]byte, maxFrameData)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- first.CloseWrite() }()
+	select {
+	case err := <-done:
+		t.Fatalf("CloseWrite returned before capacity: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	first.acknowledge(1)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		first.sendMu.Lock()
+		sent := first.finSent
+		finSeq := first.finSeq
+		first.sendMu.Unlock()
+		if sent {
+			first.acknowledge(finSeq)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fin was not queued after capacity was released")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("CloseWrite did not finish")
+	}
+}
+
+type writeCountingConn struct {
+	net.Conn
+	writes atomic.Int64
+}
+
+func (c *writeCountingConn) Write(buffer []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(buffer)
+}
+
+func TestStandbyRelayHeartbeat(t *testing.T) {
+	directA, directB := net.Pipe()
+	relayA, relayB := net.Pipe()
+	countingA := &writeCountingConn{Conn: relayA}
+	countingB := &writeCountingConn{Conn: relayB}
+	first, err := newFailover(directA, countingA, testConfig())
+	if err != nil {
+		t.Fatalf("first failover: %v", err)
+	}
+	second, err := newFailover(directB, countingB, testConfig())
+	if err != nil {
+		t.Fatalf("second failover: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = first.Close()
+		_ = second.Close()
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for countingA.writes.Load() == 0 || countingB.writes.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("standby relay did not receive heartbeats: %d/%d", countingA.writes.Load(), countingB.writes.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if first.Switched() || second.Switched() {
+		t.Fatalf("standby keepalive caused a switch: %v/%v", first.Switched(), second.Switched())
+	}
+	if _, err := first.Write([]byte("direct")); err != nil {
+		t.Fatalf("direct write: %v", err)
+	}
+	if got := readN(t, second, 6); string(got) != "direct" {
+		t.Fatalf("direct read = %q", got)
+	}
+	_ = directA.Close()
+	_ = directB.Close()
+	if _, err := first.Write([]byte("relay")); err != nil {
+		t.Fatalf("relay write: %v", err)
+	}
+	if got := readN(t, second, 5); string(got) != "relay" {
+		t.Fatalf("relay read = %q", got)
+	}
+	if !first.Switched() || !second.Switched() {
+		t.Fatalf("switched = %v/%v, want true/true", first.Switched(), second.Switched())
 	}
 }
