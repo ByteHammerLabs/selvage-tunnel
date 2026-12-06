@@ -13,6 +13,7 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -59,6 +60,7 @@ type relayConn struct {
 	private   bool
 	sendKey   [32]byte
 	recvKey   [32]byte
+	lastWrite atomic.Int64
 	cover     chan struct{}
 	coverOnce sync.Once
 
@@ -79,12 +81,19 @@ func newRelayConn(conn *websocket.Conn, private bool, sendKey, recvKey [32]byte)
 	return relay
 }
 
+func (c *relayConn) coverDue(now time.Time) bool {
+	return now.Sub(time.Unix(0, c.lastWrite.Load())) >= privateCoverPeriod
+}
+
 func (c *relayConn) coverLoop() {
 	ticker := time.NewTicker(privateCoverPeriod)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			if !c.coverDue(time.Now()) {
+				continue
+			}
 			if err := c.writeCell(nil); err != nil {
 				return
 			}
@@ -228,6 +237,9 @@ func (c *relayConn) writeCell(payload []byte) error {
 	ctx, cancel := c.deadlineContext(false)
 	err = c.conn.Write(ctx, websocket.MessageBinary, frame)
 	cancel()
+	if err == nil {
+		c.lastWrite.Store(time.Now().UnixNano())
+	}
 	return err
 }
 

@@ -228,8 +228,9 @@ func (r *room) close(code uint16, reason string) {
 
 // safeCloseCode maps reserved or zero close codes to a code that may be sent.
 func safeCloseCode(code uint16) uint16 {
-	switch code {
-	case 0, 1005, 1006, 1015:
+	switch {
+	case code == 0, code == 1004, code == 1005, code == 1006, code == 1015,
+		code >= 1016 && code <= 2999:
 		return 1001
 	default:
 		return code

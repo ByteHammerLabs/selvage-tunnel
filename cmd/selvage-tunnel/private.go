@@ -48,6 +48,17 @@ func writePrivate(path string, content []byte) error {
 	if err := os.Rename(name, path); err != nil {
 		return err
 	}
+	if directory, err := os.Open(filepath.Dir(path)); err != nil {
+		return err
+	} else {
+		if err := directory.Sync(); err != nil {
+			_ = directory.Close()
+			return err
+		}
+		if err := directory.Close(); err != nil {
+			return err
+		}
+	}
 	cleanup = false
 	return nil
 }

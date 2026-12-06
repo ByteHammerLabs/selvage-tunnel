@@ -81,6 +81,18 @@ func TestPrivateCellRejectsInvalidSizes(t *testing.T) {
 	}
 }
 
+func TestPrivateCoverOnlyAfterIdle(t *testing.T) {
+	relay := &relayConn{}
+	now := time.Now()
+	relay.lastWrite.Store(now.UnixNano())
+	if relay.coverDue(now.Add(privateCoverPeriod - time.Millisecond)) {
+		t.Fatal("cover was due while data was recent")
+	}
+	if !relay.coverDue(now.Add(privateCoverPeriod)) {
+		t.Fatal("cover was not due after the idle period")
+	}
+}
+
 func TestRelayConnPrivateFrames(t *testing.T) {
 	send, recv := privateTestKeys()
 	clientData := make(chan []byte, 1)
