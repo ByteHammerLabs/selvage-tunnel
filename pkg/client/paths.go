@@ -63,7 +63,9 @@ func runtimeDirFor(brand protocol.Brand) string {
 	} else {
 		dir = filepath.Join(os.TempDir(), brand.StorageDir+"-"+currentUID())
 	}
-	if len(dir) <= 80 {
+	// "sock-" + 8-byte hex + ".sock" plus the separator is 27 bytes.
+	const controlSocketReserve = 27
+	if len(dir)+controlSocketReserve <= 100 {
 		return dir
 	}
 	sum := sha256.Sum256([]byte(dir))

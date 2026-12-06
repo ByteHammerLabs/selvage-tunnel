@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/acme"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
@@ -17,6 +18,7 @@ import (
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/issuer"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/jobs"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/store"
+	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 )
 
 func TestMaxConnectionsClamp(t *testing.T) {
@@ -343,5 +345,27 @@ func TestAdminMountedOnlyWithAToken(t *testing.T) {
 	}
 	if !withToken.App.Admin.Authorized(token) || withToken.App.Admin.Authorized("") {
 		t.Fatal("admin authorization does not follow the configured token")
+	}
+}
+
+func TestPeerRoomConfigFromEnv(t *testing.T) {
+	brand := protocol.DefaultBrand()
+	t.Setenv(brand.Env("PEER_MAX_CONNECTIONS_PER_IP"), "128")
+	t.Setenv(brand.Env("PEER_MAX_LIFETIME_MS"), "2000")
+	cfg, err := peerRoomConfig(brand)
+	if err != nil {
+		t.Fatalf("peerRoomConfig: %v", err)
+	}
+	if cfg.MaxConnectionsPerIP != 128 || cfg.MaxLifetime != 2*time.Second {
+		t.Fatalf("config = %+v", cfg)
+	}
+	t.Setenv(brand.Env("PEER_MAX_CONNECTIONS_PER_IP"), "-1")
+	cfg, err = peerRoomConfig(brand)
+	if err != nil || cfg.MaxConnectionsPerIP != -1 {
+		t.Fatalf("disabled quota = %+v, %v", cfg, err)
+	}
+	t.Setenv(brand.Env("PEER_MAX_CONNECTIONS_PER_IP"), "bad")
+	if _, err := peerRoomConfig(brand); err == nil {
+		t.Fatal("invalid quota was accepted")
 	}
 }

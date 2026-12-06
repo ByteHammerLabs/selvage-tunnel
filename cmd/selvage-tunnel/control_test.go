@@ -48,7 +48,7 @@ func TestRefusesRuntimeDirsOtherUsersControl(t *testing.T) {
 }
 
 func TestControlSocketShortensLongPaths(t *testing.T) {
-	runtime := filepath.Join(t.TempDir(), strings.Repeat("x", 50))
+	runtime := filepath.Join(t.TempDir(), strings.Repeat("x", 80))
 	t.Setenv("XDG_RUNTIME_DIR", runtime)
 	profile := strings.Repeat("a", 63)
 	paths := controlPaths(profile)
