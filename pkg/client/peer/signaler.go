@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +42,8 @@ type pathMessage struct {
 	Direct bool   `json:"direct"`
 }
 
+const relayDialTimeout = 5 * time.Second
+
 var errNoDirectTransport = errors.New("peer: no common direct transport")
 
 type signaler struct {
@@ -55,6 +58,7 @@ type signaler struct {
 	direct        bool
 	relayEndpoint string
 	relayToken    string
+	relayURLs     []string
 
 	sendMu     sync.Mutex
 	exchangeCh chan p2p.Offer
@@ -68,7 +72,7 @@ type signaler struct {
 	closeOnce sync.Once
 }
 
-func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code string, creator bool, transports []string, version p2p.Version, private bool) (*signaler, error) {
+func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code string, creator bool, transports []string, version p2p.Version, private bool, relayURLs []string) (*signaler, error) {
 	base := apiClient.API().Base()
 	if base == nil {
 		return nil, &client.NoAPIError{Message: apiClient.Brand().Render(apiClient.Brand().NoAPIError, client.Version)}
@@ -106,6 +110,7 @@ func dialSignaler(ctx context.Context, apiClient *client.Client, roomID, code st
 		wire:       apiClient.Brand().Protocol,
 		role:       role,
 		version:    version,
+		relayURLs:  append([]string(nil), relayURLs...),
 		signalKey:  signalKeyFor(version, code, roomID),
 		exchangeCh: make(chan p2p.Offer, 1),
 		readyCh:    make(chan struct{}, 1),
@@ -396,14 +401,38 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	if s.relayEndpoint == "" || s.relayToken == "" {
 		return nil, p2p.ErrNoRelay
 	}
+	targets, configErrs := relayPoolTargets(s.base, s.relayEndpoint, s.relayURLs)
+	if len(targets) == 0 {
+		return nil, errors.Join(configErrs...)
+	}
 	headers := http.Header{}
 	subprotocols := []string{s.wire.P2PRelaySubprotocolV2}
 	headers.Set("Authorization", "Bearer "+s.relayToken)
 	if s.version == p2p.VersionV3 {
 		subprotocols = []string{s.wire.P2PRelaySubprotocolV3}
 	}
-	target, _ := websocketTarget(s.base, s.relayEndpoint, nil)
-	conn, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{
+	var failures []error
+	for index, target := range targets {
+		conn, err := s.dialRelayTarget(ctx, target, headers, subprotocols)
+		if err == nil {
+			return newRelayConn(conn, s.private), nil
+		}
+		failures = append(failures, fmt.Errorf("peer: relay candidate %d: %w", index+1, err))
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	failures = append(failures, configErrs...)
+	if len(failures) == 0 {
+		return nil, p2p.ErrNoRelay
+	}
+	return nil, errors.Join(failures...)
+}
+
+func (s *signaler) dialRelayTarget(ctx context.Context, target string, headers http.Header, subprotocols []string) (*websocket.Conn, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, relayDialTimeout)
+	defer cancel()
+	conn, response, err := websocket.Dial(attemptCtx, target, &websocket.DialOptions{
 		HTTPClient:   s.httpClient,
 		HTTPHeader:   headers,
 		Subprotocols: subprotocols,
@@ -411,15 +440,124 @@ func (s *signaler) dialRelay(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		if response != nil {
 			_ = response.Body.Close()
-			return nil, fmt.Errorf("peer: relay websocket: %w (HTTP %d)", err, response.StatusCode)
+			return nil, fmt.Errorf("relay websocket: %w (HTTP %d)", err, response.StatusCode)
 		}
-		return nil, fmt.Errorf("peer: relay websocket: %w", err)
+		return nil, fmt.Errorf("relay websocket: %w", err)
 	}
 	if !allowedRelaySubprotocol(conn.Subprotocol(), s.version, s.wire) {
 		_ = conn.CloseNow()
-		return nil, fmt.Errorf("peer: relay selected subprotocol %q", conn.Subprotocol())
+		return nil, fmt.Errorf("relay selected subprotocol %q", conn.Subprotocol())
 	}
-	return newRelayConn(conn, s.private), nil
+	return conn, nil
+}
+
+// relayPoolTargets returns the server-provided endpoint first, then each
+// configured relay base in order. Configured values may be absolute relay
+// origins/prefixes or paths relative to the API origin.
+func relayPoolTargets(base *url.URL, endpoint string, configured []string) ([]string, []error) {
+	if base == nil {
+		return nil, []error{errors.New("peer: relay URL needs an API base")}
+	}
+	primary, _ := websocketTarget(base, endpoint, nil)
+	targets := []string{primary}
+	var configErrs []error
+	for index, raw := range configured {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		target, err := relayPoolTarget(base, value, endpoint)
+		if err != nil {
+			configErrs = append(configErrs, fmt.Errorf("peer: relay candidate %d: %w", index+2, err))
+			continue
+		}
+		if !containsRelayTarget(targets, target) {
+			targets = append(targets, target)
+		}
+	}
+	return targets, configErrs
+}
+
+func relayPoolTarget(base *url.URL, value, endpoint string) (string, error) {
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return "", fmt.Errorf("peer: invalid relay URL: %w", err)
+	}
+	var target url.URL
+	if parsed.IsAbs() {
+		target = *parsed
+		switch target.Scheme {
+		case "https":
+			target.Scheme = "wss"
+		case "http":
+			if !loopbackRelayHost(target.Hostname()) {
+				return "", errors.New("peer: plaintext relay URL is only allowed for loopback")
+			}
+			target.Scheme = "ws"
+		case "wss":
+		case "ws":
+			if !loopbackRelayHost(target.Hostname()) {
+				return "", errors.New("peer: plaintext relay URL is only allowed for loopback")
+			}
+		default:
+			return "", fmt.Errorf("peer: unsupported relay URL scheme %q", target.Scheme)
+		}
+		if target.Host == "" {
+			return "", errors.New("peer: relay URL has no host")
+		}
+	} else {
+		if base == nil {
+			return "", errors.New("peer: relay URL needs an API base")
+		}
+		target = *base.ResolveReference(parsed)
+		switch target.Scheme {
+		case "https":
+			target.Scheme = "wss"
+		case "wss":
+		case "http":
+			if !loopbackRelayHost(target.Hostname()) {
+				return "", errors.New("peer: plaintext relay URL is only allowed for loopback")
+			}
+			target.Scheme = "ws"
+		case "ws":
+			if !loopbackRelayHost(target.Hostname()) {
+				return "", errors.New("peer: plaintext relay URL is only allowed for loopback")
+			}
+		default:
+			return "", fmt.Errorf("peer: unsupported relay URL scheme %q", target.Scheme)
+		}
+	}
+	target.Path = joinRelayPath(target.Path, endpoint)
+	target.RawQuery = ""
+	target.Fragment = ""
+	return target.String(), nil
+}
+
+func joinRelayPath(prefix, endpoint string) string {
+	if prefix == "" || prefix == "/" {
+		return endpoint
+	}
+	if endpoint == "" {
+		return prefix
+	}
+	return strings.TrimRight(prefix, "/") + "/" + strings.TrimLeft(endpoint, "/")
+}
+
+func loopbackRelayHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func containsRelayTarget(targets []string, target string) bool {
+	for _, existing := range targets {
+		if existing == target {
+			return true
+		}
+	}
+	return false
 }
 
 // signalKeyFor derives the v3 key from the separate secret, or the v2 key
