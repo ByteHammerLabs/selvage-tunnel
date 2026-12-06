@@ -58,6 +58,7 @@ func schemaStatements() []string {
   value text NOT NULL
 )`,
 		rateLimitsStatement(),
+		rateLimitsIndex,
 	}
 }
 
@@ -118,6 +119,9 @@ func ensureRateLimits(ctx context.Context, s *Postgres) error {
 	err := row.Scan(new(sql.NullInt64))
 	// LIMIT 0 returns no rows on PostgreSQL, so ErrNoRows means the table exists.
 	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		if err := s.gorm.WithContext(ctx).Exec(rateLimitsIndex).Error; err != nil {
+			return storageError(err)
+		}
 		return nil
 	}
 	if sqlState(err) != undefinedTable {

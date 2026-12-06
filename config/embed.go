@@ -3,10 +3,16 @@
 // internal application configuration (see internal/config for that).
 package config
 
-import _ "embed"
+import (
+	"bytes"
+	_ "embed"
+)
 
-// BrandJSON is the contents of config/brand.json. pkg/protocol parses and
+// brandJSON is the embedded config/brand.json. pkg/protocol parses and
 // validates it; BRAND_FILE can replace it at runtime.
 //
 //go:embed brand.json
-var BrandJSON []byte
+var brandJSON []byte
+
+// BrandJSON returns a defensive copy of the embedded brand configuration.
+func BrandJSON() []byte { return bytes.Clone(brandJSON) }

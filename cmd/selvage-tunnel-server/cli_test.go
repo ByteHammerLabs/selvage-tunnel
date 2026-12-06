@@ -64,7 +64,7 @@ func TestParseCLIHelp(t *testing.T) {
 		}
 	}
 	if got := len(config.Flags()); got != 61 {
-		t.Fatalf("config.Flags() has %d entries, want 60", got)
+		t.Fatalf("config.Flags() has %d entries, want 61", got)
 	}
 	var version bytes.Buffer
 	if err := run([]string{"--version"}, noEnv, &version); err != nil {

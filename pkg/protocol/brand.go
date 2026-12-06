@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -71,7 +72,7 @@ type brandFile struct {
 // DefaultBrand returns the default profile from the embedded configuration.
 // The embedded file is validated by tests; a malformed file is a build error.
 func DefaultBrand() Brand {
-	brand, err := resolveBrand(rootconfig.BrandJSON, "")
+	brand, err := resolveBrand(rootconfig.BrandJSON(), "")
 	if err != nil {
 		panic("protocol: embedded config/brand.json is invalid: " + err.Error())
 	}
@@ -82,7 +83,7 @@ func DefaultBrand() Brand {
 // file; BRAND_PROFILE selects a profile. The selected profile chooses its own
 // environment-variable prefix.
 func LoadBrand(getenv func(string) (string, bool)) (Brand, error) {
-	data := rootconfig.BrandJSON
+	data := rootconfig.BrandJSON()
 	if path, ok := getenv("BRAND_FILE"); ok && path != "" {
 		read, err := os.ReadFile(path)
 		if err != nil {
@@ -146,6 +147,23 @@ func (b Brand) validate() error {
 		if value == "" {
 			return fmt.Errorf("%s is empty", name)
 		}
+	}
+	if b.DefaultAPI != "" {
+		parsed, err := url.Parse(b.DefaultAPI)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("default_api %q must be an http(s) URL with a host, no userinfo, query, or fragment", b.DefaultAPI)
+		}
+	}
+	if b.Domain != "" {
+		for _, label := range strings.Split(b.Domain, ".") {
+			if !isLabel(label) {
+				return fmt.Errorf("domain %q is not a dotted DNS name", b.Domain)
+			}
+		}
+	}
+	if b.StorageDir == "" || b.StorageDir == "." || b.StorageDir == ".." || strings.ContainsAny(b.StorageDir, "/\\") {
+		return fmt.Errorf("storage_dir %q must be a single path segment", b.StorageDir)
 	}
 	protocol := map[string]string{
 		"bridge_subprotocol":       b.Protocol.BridgeSubprotocol,

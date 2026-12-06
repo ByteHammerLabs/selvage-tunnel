@@ -789,3 +789,19 @@ func TestMergesWaitingReadsIntoBatches(t *testing.T) {
 		t.Fatalf("tunnel_batch operations = %d, want 3", got)
 	}
 }
+
+func TestCreatesRateLimitsIndex(t *testing.T) {
+	store := testStore(t)
+	ctx := context.Background()
+	if err := store.gorm.Exec("DROP INDEX IF EXISTS rate_limits_tat").Error; err != nil {
+		t.Fatalf("dropping index: %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var name string
+	row := store.gorm.Raw("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'rate_limits' AND indexname = 'rate_limits_tat'").Row()
+	if err := row.Scan(&name); err != nil || name != "rate_limits_tat" {
+		t.Fatalf("rate_limits_tat = %q, %v; want rate_limits_tat", name, err)
+	}
+}
