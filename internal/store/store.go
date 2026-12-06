@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -290,6 +292,15 @@ var mysqlTLSModes = map[string]string{
 	"verify-identity": "verify-full",
 }
 
+// absoluteSocketHost reports whether pgx will treat value as a Unix socket path.
+// pgx only recognizes absolute filesystem paths; "@name" is a TCP host.
+func absoluteSocketHost(value string) bool {
+	if strings.HasPrefix(value, "/") {
+		return true
+	}
+	return runtime.GOOS == "windows" && filepath.IsAbs(value)
+}
+
 // ConnectOptions parses DATABASE_URL and enforces TLS: a remote database must use
 // sslmode require / verify-ca / verify-full (verify-full when unset); only a loopback
 // host or socket may skip TLS. A private-network IP literal (RFC1918 / IPv6 ULA /
@@ -316,12 +327,25 @@ func ConnectOptions(raw string) (Options, error) {
 	if mapped, ok := mysqlTLSModes[mode]; ok {
 		mode = mapped
 	}
-	socket := query.Get("host")
-	if socket != "" && !strings.HasPrefix(socket, "/") && !strings.HasPrefix(socket, "@") {
-		return Options{}, errors.New("DATABASE_URL host= must be an absolute Unix socket path")
+	hostValues := query["host"]
+	if len(hostValues) > 1 {
+		return Options{}, errors.New("DATABASE_URL must not repeat host=")
+	}
+	socket := ""
+	if len(hostValues) == 1 {
+		socket = hostValues[0]
+	}
+	socketLocal := socket != ""
+	if socket != "" {
+		for _, value := range strings.Split(socket, ",") {
+			host := strings.TrimSpace(value)
+			if host == "" || !absoluteSocketHost(host) {
+				return Options{}, errors.New("DATABASE_URL host= must contain only absolute Unix socket paths")
+			}
+		}
 	}
 	host := parsed.Hostname()
-	local := socket != "" || strings.EqualFold(host, "localhost") || isLoopback(host)
+	local := socketLocal || strings.EqualFold(host, "localhost") || isLoopback(host)
 	if !local {
 		if !explicit {
 			mode = "verify-full"
