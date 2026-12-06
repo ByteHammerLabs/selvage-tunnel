@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -49,12 +50,15 @@ func openPrivateAppend(path string) (*os.File, error) {
 
 // restrict tightens an existing path when group or other permissions are set.
 func restrict(path string, mode fs.FileMode) error {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to tighten symlink %q", path)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return os.Chmod(path, mode)
@@ -62,8 +66,10 @@ func restrict(path string, mode fs.FileMode) error {
 	return nil
 }
 
-// tighten tightens world-readable files left by older versions.
-func tighten(profile string) {
+// tighten tightens world-readable files left by older versions. dataRoot is the
+// active brand's data directory; it contains profile identities and the
+// optional P2P identity/trust files.
+func tighten(profile, dataRoot string) {
 	config := configPath(profile)
 	paths := controlPaths(profile)
 	directories := []string{
@@ -71,12 +77,27 @@ func tighten(profile string) {
 		filepath.Dir(filepath.Dir(paths.Log)),
 		filepath.Dir(paths.Log),
 	}
+	files := []string{config, paths.Log, paths.LastError}
+	if dataRoot != "" {
+		profileDir := filepath.Join(dataRoot, profile)
+		p2pDir := filepath.Join(dataRoot, "p2p")
+		directories = append(directories, dataRoot, profileDir, p2pDir)
+		for _, name := range []string{
+			"token", "private-key.pem", "certificate.pem", "chain.pem",
+			"pending.json", "tunnel.json",
+		} {
+			files = append(files, filepath.Join(profileDir, name))
+		}
+		for _, name := range []string{"identity.key", "identity.pem", "trust.json"} {
+			files = append(files, filepath.Join(p2pDir, name))
+		}
+	}
 	for _, directory := range directories {
 		if directory != "" {
 			_ = restrict(directory, 0o700)
 		}
 	}
-	for _, file := range []string{config, paths.Log, paths.LastError} {
+	for _, file := range files {
 		_ = restrict(file, 0o600)
 	}
 }

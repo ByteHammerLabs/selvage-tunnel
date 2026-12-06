@@ -46,7 +46,7 @@ func run(arguments []string, stdout, stderr io.Writer) error {
 	if !protocol.IsValidProfile(options.profile) {
 		return errors.New("profile names must contain only lowercase letters, numbers, and hyphens")
 	}
-	tighten(options.profile)
+	tighten(options.profile, client.DefaultStorageForBrand(options.brand).Root())
 	caCert := options.caCert
 	if caCert != "" {
 		if _, err := client.ReadCACertificates(caCert); err != nil {

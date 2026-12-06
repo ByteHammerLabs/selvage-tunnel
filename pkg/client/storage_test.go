@@ -122,3 +122,74 @@ func TestProvisionGeneratesValidCSR(t *testing.T) {
 		t.Fatalf("CheckSignature: %v", err)
 	}
 }
+
+func TestLoadTightensOldPermissions(t *testing.T) {
+	storage := NewStorage(t.TempDir())
+	identity := &Identity{
+		ID: "demo", Hostname: "demo.selvage-tunnel.example", Token: "token",
+		PrivateKey: "KEY", Certificate: "CERT", Chain: "CHAIN",
+		CertificateExpiry: "2099-01-01T00:00:00.000Z",
+	}
+	if err := storage.Save("default", identity); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	profileDir := filepath.Join(storage.Root(), "default")
+	if err := os.Chmod(storage.Root(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"token", "private-key.pem", "certificate.pem", "chain.pem", "tunnel.json"} {
+		if err := os.Chmod(filepath.Join(profileDir, name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := storage.Load("default"); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, path := range []string{storage.Root(), profileDir} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode = %v, %v; want 700", path, info, err)
+		}
+	}
+	for _, name := range []string{"token", "private-key.pem", "certificate.pem", "chain.pem", "tunnel.json"} {
+		path := filepath.Join(profileDir, name)
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %v, %v; want 600", path, info, err)
+		}
+	}
+}
+
+func TestLoadRejectsSymlinkIdentityFile(t *testing.T) {
+	storage := NewStorage(t.TempDir())
+	identity := &Identity{
+		ID: "demo", Hostname: "demo.selvage-tunnel.example", Token: "token",
+		PrivateKey: "KEY", Certificate: "CERT", Chain: "CHAIN",
+		CertificateExpiry: "2099-01-01T00:00:00.000Z",
+	}
+	if err := storage.Save("default", identity); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(target, []byte("do not touch"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(storage.Root(), "default", "token")
+	if err := os.Remove(token); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, token); err != nil {
+		t.Fatal(err)
+	}
+	_, err := storage.Load("default")
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Load error = %v, want a symlink rejection", err)
+	}
+	info, statErr := os.Stat(target)
+	if statErr != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("symlink target mode = %v, %v; want unchanged 644", info, statErr)
+	}
+}
