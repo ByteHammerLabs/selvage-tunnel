@@ -106,6 +106,7 @@ func (s *testSignaler) Path(ctx context.Context, direct bool) (bool, error) {
 	}
 }
 
+// lab is the vnet topology from docs/adr/ADR-006: a WAN with a STUN/TURN
 // server and two LANs behind configurable NATs.
 type lab struct {
 	wan    *vnet.Router
@@ -114,6 +115,8 @@ type lab struct {
 	server *turn.Server
 	stun   *stun.URI
 }
+
+const testRoomID = "00000000000000000000000000"
 
 const (
 	labWANIP    = "1.2.3.4"
@@ -284,8 +287,8 @@ func TestDirectOverNAT(t *testing.T) {
 			transport := p2p.NewICEQUIC()
 			signalA, signalB := newSignalerPair()
 			relayA, relayB := relayPair()
-			cfgA := p2p.Config{Signal: signalA, Relay: relayA, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netA, DirectBudget: 5 * time.Second}
-			cfgB := p2p.Config{Signal: signalB, Relay: relayB, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netB, DirectBudget: 5 * time.Second}
+			cfgA := p2p.Config{RoomID: testRoomID, Signal: signalA, Relay: relayA, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netA, DirectBudget: 5 * time.Second}
+			cfgB := p2p.Config{RoomID: testRoomID, Signal: signalB, Relay: relayB, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netB, DirectBudget: 5 * time.Second}
 			sessions, dialErr, acceptErr := establish(t, transport, cfgA, cfgB, 20*time.Second)
 			if dialErr != nil || acceptErr != nil {
 				t.Fatalf("direct: dial=%v accept=%v", dialErr, acceptErr)
@@ -308,8 +311,8 @@ func TestFallsBackToRelayOnSymmetricNAT(t *testing.T) {
 	transport := p2p.NewICEQUIC()
 	signalA, signalB := newSignalerPair()
 	relayA, relayB := relayPair()
-	cfgA := p2p.Config{Signal: signalA, Relay: relayA, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netA, DirectBudget: time.Second}
-	cfgB := p2p.Config{Signal: signalB, Relay: relayB, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netB, DirectBudget: time.Second}
+	cfgA := p2p.Config{RoomID: testRoomID, Signal: signalA, Relay: relayA, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netA, DirectBudget: time.Second}
+	cfgB := p2p.Config{RoomID: testRoomID, Signal: signalB, Relay: relayB, Secret: []byte("test-secret"), URLs: []*stun.URI{network.stun}, Net: network.netB, DirectBudget: time.Second}
 	sessions, dialErr, acceptErr := establish(t, transport, cfgA, cfgB, 15*time.Second)
 	if dialErr != nil || acceptErr != nil {
 		t.Fatalf("relay session: dial=%v accept=%v", dialErr, acceptErr)
@@ -330,8 +333,8 @@ func TestRejectsWrongPairingSecret(t *testing.T) {
 	transport := p2p.NewICEQUIC()
 	signalA, signalB := newSignalerPair()
 	relayA, relayB := relayPair()
-	cfgA := p2p.Config{Signal: signalA, Relay: relayA, Secret: []byte("secret-a"), URLs: []*stun.URI{network.stun}, Net: network.netA, DirectBudget: 5 * time.Second}
-	cfgB := p2p.Config{Signal: signalB, Relay: relayB, Secret: []byte("secret-b"), URLs: []*stun.URI{network.stun}, Net: network.netB, DirectBudget: 5 * time.Second}
+	cfgA := p2p.Config{RoomID: testRoomID, Signal: signalA, Relay: relayA, Secret: []byte("secret-a"), URLs: []*stun.URI{network.stun}, Net: network.netA, DirectBudget: 5 * time.Second}
+	cfgB := p2p.Config{RoomID: testRoomID, Signal: signalB, Relay: relayB, Secret: []byte("secret-b"), URLs: []*stun.URI{network.stun}, Net: network.netB, DirectBudget: 5 * time.Second}
 	_, dialErr, acceptErr := establish(t, transport, cfgA, cfgB, 20*time.Second)
 	if !errors.Is(dialErr, p2p.ErrAuthFailed) || !errors.Is(acceptErr, p2p.ErrAuthFailed) {
 		t.Fatalf("wrong secret: dial=%v accept=%v", dialErr, acceptErr)
@@ -370,10 +373,11 @@ func TestConfigValidation(t *testing.T) {
 	if _, err := transport.Dial(ctx, p2p.Config{}); !errors.Is(err, p2p.ErrNoSignal) {
 		t.Fatalf("no signaler: %v", err)
 	}
-	if _, err := transport.Accept(ctx, p2p.Config{Signal: fixedSignaler{}}); !errors.Is(err, p2p.ErrNoSecret) {
+	if _, err := transport.Accept(ctx, p2p.Config{RoomID: testRoomID, Signal: fixedSignaler{}}); !errors.Is(err, p2p.ErrNoSecret) {
 		t.Fatalf("no secret: %v", err)
 	}
 	_, err := transport.Dial(ctx, p2p.Config{
+		RoomID: testRoomID,
 		Signal: fixedSignaler{offer: p2p.Offer{Transport: "not-ice-quic"}},
 		Secret: []byte("secret"),
 	})

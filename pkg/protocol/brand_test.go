@@ -26,7 +26,7 @@ func TestDefaultBrandComesFromConfig(t *testing.T) {
 	if brand.Profile != "selvage-tunnel" || brand.Name != "selvage-tunnel" {
 		t.Fatalf("default profile = %+v", brand)
 	}
-	if brand.Protocol.BridgeSubprotocol == "" || brand.Protocol.P2PSubprotocol == "" {
+	if brand.Protocol.BridgeSubprotocol == "" || brand.Protocol.P2PSubprotocolV2 == "" {
 		t.Fatalf("protocol tokens = %+v", brand.Protocol)
 	}
 	if brand.UserAgentFor("1.2.3") != "selvage-tunnel/1.2.3" {
@@ -38,14 +38,14 @@ func TestProfilesAreConfigData(t *testing.T) {
 	expected := testconfig.Get().Brand.Upstream
 	upstream := loadBrand(t, map[string]string{"BRAND_PROFILE": expected.Profile})
 	if upstream.Name != expected.Name || upstream.EnvPrefix != expected.EnvPrefix {
-		t.Fatalf("compatibility profile = %+v", upstream)
+		t.Fatalf("upstream profile = %+v", upstream)
 	}
 	if upstream.DefaultAPI != expected.DefaultAPI || upstream.Domain != expected.Domain ||
 		upstream.ACMEEmail != expected.ACMEEmail {
-		t.Fatalf("compatibility defaults = %+v", upstream)
+		t.Fatalf("upstream defaults = %+v", upstream)
 	}
 	if upstream.UserAgentFor("1.2.3") != expected.UserAgentPrefix+"/1.2.3" {
-		t.Fatalf("compatibility user agent = %q", upstream.UserAgentFor("1.2.3"))
+		t.Fatalf("upstream user agent = %q", upstream.UserAgentFor("1.2.3"))
 	}
 	def := loadBrand(t, map[string]string{"BRAND_PROFILE": DefaultBrand().Profile})
 	if def.DefaultAPI != "" || def.Domain != "" || def.ACMEEmail != "" {

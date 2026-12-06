@@ -155,16 +155,19 @@ without it they skip explicitly.
 - P2P v3 (the default) uses one-time `nameplate-secret` codes: the server sees
   only the 13-character nameplate, never the secret, and a closed nameplate cannot
   be reused. P2P v2 is a 26-character transition mode (`--v2-pairing`); P2P v1 is
-  legacy for old servers and is not blind against a malicious control plane.
+  removed.
 - P2P v3/v2 encrypt offer/answer metadata with a code-derived AEAD and bind the
-  pairing HMAC to the TLS exporter. The server still sees connection source IPs,
-  timing, and frame sizes. Use `--relay-only`/TURN or a proxy when IP privacy
-  matters. `--sas <6 digits>` can require an out-of-band SAS comparison;
+  pairing HMAC to the TLS exporter. `--relay-only` skips ICE/STUN/QUIC entirely
+  and never discloses local candidates; combine it with TURN or a proxy for IP
+  privacy. The server still sees connection source IPs, timing, and frame sizes.
+  P2P room logs do not contain nameplates, tokens, source IPs, or ICE metadata.
+  `--sas <6 digits>` can require an out-of-band SAS comparison;
   `--expect-identity <fingerprint>` can require a pinned Ed25519 identity.
-- Blind Peer P0 is in progress: v3 one-time pairing and Ed25519 identity/TOFU/QR/SAS
-  are implemented; metadata log redaction and P2P v1 removal are pending. Use
-  `peer identity`, `peer trust`, `peer verify`, and `--expect-identity` to inspect
-  or pin a peer fingerprint.
+- Blind Peer P0 is nearly complete: v3 one-time pairing, Ed25519 identity/TOFU/QR/SAS,
+  metadata log redaction, relay-only privacy, and P2P v1 removal are implemented;
+  the remaining engineering item is direct-path MITM/downgrade coverage and
+  `--code-file`. Use `peer identity`, `peer trust`, `peer verify`, and
+  `--expect-identity` to inspect or pin a peer fingerprint.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 
@@ -174,7 +177,7 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 - The default product profile is `selvage-tunnel`; an `opentunnel` compatibility
   profile preserves the v1 wire names where interoperability requires them.
 - P2P peer mode is additive and optional; v3 is the default, v2 is a transition
-  mode, and v1 is legacy for old servers. Anonymous visitors always use the relay.
+  mode, and P2P v1 is removed. Anonymous visitors always use the relay.
 
 ## License
 

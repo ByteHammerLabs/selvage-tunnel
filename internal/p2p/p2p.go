@@ -47,8 +47,6 @@ const (
 type Version = peerproto.Version
 
 const (
-	// VersionV1 is the legacy pairing protocol.
-	VersionV1 = peerproto.VersionV1
 	// VersionV2 separates the rendezvous ID from the secret and binds the
 	// pairing HMAC to the TLS exporter.
 	VersionV2 = peerproto.VersionV2
@@ -107,12 +105,14 @@ type Config struct {
 	PortMax uint16
 	// DirectBudget is the ICE + QUIC direct-attempt budget (default 5s).
 	DirectBudget time.Duration
+	// DisableDirect skips ICE/STUN/QUIC entirely and uses the relay. It is set
+	// by relay-only clients so they do not leak IP candidates.
+	DisableDirect bool
 	// Net is an optional transport.Net for tests or custom networks.
 	Net transport.Net
-	// Version selects the pairing transcript. The zero value is v1 so older
-	// callers and tests keep their behavior.
+	// Version selects the pairing transcript. The zero value defaults to v2.
 	Version Version
-	// RoomID is the public v2 rendezvous ID or v3 nameplate. It is ignored for v1.
+	// RoomID is the public v2 rendezvous ID or v3 nameplate.
 	RoomID string
 	// Identity and Trust are required for v3: the persistent Ed25519 identity
 	// and the local TOFU store.
@@ -126,24 +126,21 @@ type Config struct {
 
 func (c Config) withProtocolDefaults() Config {
 	brand := protocol.DefaultBrand()
+	if c.Version != VersionV2 && c.Version != VersionV3 {
+		c.Version = VersionV2
+	}
 	if c.ALPN == "" {
-		switch c.Version {
-		case VersionV3:
+		if c.Version == VersionV3 {
 			c.ALPN = brand.Protocol.P2PALPNV3
-		case VersionV2:
+		} else {
 			c.ALPN = brand.Protocol.P2PALPNV2
-		default:
-			c.ALPN = brand.Protocol.P2PALPN
 		}
 	}
 	if c.SASDomain == "" {
-		switch c.Version {
-		case VersionV3:
+		if c.Version == VersionV3 {
 			c.SASDomain = brand.Protocol.P2PSASDomainV3
-		case VersionV2:
+		} else {
 			c.SASDomain = brand.Protocol.P2PSASDomainV2
-		default:
-			c.SASDomain = brand.Protocol.P2PSASDomain
 		}
 	}
 	return c
@@ -279,10 +276,6 @@ func Negotiate(local, remote []string) (string, bool) {
 	return "", false
 }
 
-func pairingKey(secret []byte, domain string) [32]byte {
-	return sha256.Sum256(append([]byte(domain+":"), secret...))
-}
-
 func pairingMAC(key [32]byte, label string, first, second []byte) [32]byte {
 	mac := hmac.New(sha256.New, key[:])
 	mac.Write([]byte(label))
@@ -323,65 +316,6 @@ func sasCode(secret []byte, cert *x509.Certificate, domain string) string {
 	sum := h.Sum(nil)
 	n := binary.BigEndian.Uint32(sum[:4]) % 1000000
 	return fmt.Sprintf("%06d", n)
-}
-
-// authenticate runs the mutual HMAC challenge on the reliable stream.
-func authenticate(ctx context.Context, stream Stream, secret []byte, domain string, controlling bool) error {
-	key := pairingKey(secret, domain)
-	deadline := time.Now().Add(5 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = stream.SetDeadline(deadline)
-	defer func() { _ = stream.SetDeadline(time.Time{}) }()
-
-	var dialerNonce, acceptorNonce [32]byte
-	if controlling {
-		if _, err := rand.Read(dialerNonce[:]); err != nil {
-			return err
-		}
-		if _, err := stream.Write(dialerNonce[:]); err != nil {
-			return err
-		}
-		if _, err := io.ReadFull(stream, acceptorNonce[:]); err != nil {
-			return err
-		}
-		var got [32]byte
-		if _, err := io.ReadFull(stream, got[:]); err != nil {
-			return err
-		}
-		want := pairingMAC(key, "acceptor", dialerNonce[:], acceptorNonce[:])
-		if !hmac.Equal(got[:], want[:]) {
-			return ErrAuthFailed
-		}
-		reply := pairingMAC(key, "dialer", acceptorNonce[:], dialerNonce[:])
-		if _, err := stream.Write(reply[:]); err != nil {
-			return err
-		}
-		return nil
-	}
-	if _, err := io.ReadFull(stream, dialerNonce[:]); err != nil {
-		return err
-	}
-	if _, err := rand.Read(acceptorNonce[:]); err != nil {
-		return err
-	}
-	if _, err := stream.Write(acceptorNonce[:]); err != nil {
-		return err
-	}
-	proof := pairingMAC(key, "acceptor", dialerNonce[:], acceptorNonce[:])
-	if _, err := stream.Write(proof[:]); err != nil {
-		return err
-	}
-	var got [32]byte
-	if _, err := io.ReadFull(stream, got[:]); err != nil {
-		return err
-	}
-	want := pairingMAC(key, "dialer", acceptorNonce[:], dialerNonce[:])
-	if !hmac.Equal(got[:], want[:]) {
-		return ErrAuthFailed
-	}
-	return nil
 }
 
 // pairingKeyV2 is the v2 pairing key. The domain is the brand's v2 SAS domain;

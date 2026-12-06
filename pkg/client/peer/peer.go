@@ -34,9 +34,6 @@ type Config struct {
 	// PortMin/PortMax restrict the ICE UDP port range; 0 lets the system pick.
 	PortMin uint16
 	PortMax uint16
-	// LegacyPairing forces the v1 pairing protocol. v1 is not blind against a
-	// malicious signaling/relay server; use it only for old peers.
-	LegacyPairing bool
 	// V2Pairing uses the v2 pairing protocol with a 26-character code. It is
 	// a transition mode for servers that do not support v3 yet.
 	V2Pairing bool
@@ -74,9 +71,6 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	if cfg.Client == nil {
 		return nil, errors.New("peer: client is required")
 	}
-	if cfg.V2Pairing && cfg.LegacyPairing {
-		return nil, errors.New("peer: v2 and v1 pairing are mutually exclusive")
-	}
 	urls, err := parseSTUN(cfg.STUN)
 	if err != nil {
 		return nil, err
@@ -89,15 +83,6 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	var roomID, secret string
 	var alpn, sasDomain string
 	switch {
-	case cfg.LegacyPairing:
-		if !peerproto.ValidCode(code) {
-			return nil, errors.New("peer: invalid room code")
-		}
-		version = p2p.VersionV1
-		roomID = code
-		secret = code
-		alpn = cfg.Client.Brand().Protocol.P2PALPN
-		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomain
 	case cfg.V2Pairing:
 		if !peerproto.ValidCode(code) {
 			return nil, errors.New("peer: invalid room code")
@@ -146,6 +131,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 		Secret:           []byte(secret),
 		URLs:             urls,
 		DirectBudget:     cfg.DirectBudget,
+		DisableDirect:    !signaler.direct,
 		PortMin:          cfg.PortMin,
 		PortMax:          cfg.PortMax,
 		Net:              cfg.net,

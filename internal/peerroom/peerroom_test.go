@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/api"
+	"github.com/ByteHammerLabs/selvage-tunnel/internal/logging"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/peerroom"
 	"github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol"
 	peerproto "github.com/ByteHammerLabs/selvage-tunnel/pkg/protocol/p2p"
@@ -24,7 +25,7 @@ var _ api.PeerHandler = (*peerroom.Manager)(nil)
 func newTestServer(t *testing.T, cfg peerroom.Config) (*peerroom.Manager, *httptest.Server) {
 	t.Helper()
 	manager := peerroom.NewManager(cfg)
-	server := httptest.NewServer(&api.App{Peer: manager, PeerAllowV1: true})
+	server := httptest.NewServer(&api.App{Peer: manager})
 	t.Cleanup(func() {
 		manager.Close()
 		server.Close()
@@ -45,7 +46,7 @@ func dial(t *testing.T, server *httptest.Server, code, subprotocol string) (*web
 
 func mustDial(t *testing.T, server *httptest.Server, code string) *websocket.Conn {
 	t.Helper()
-	conn, response, err := dial(t, server, code, protocol.DefaultBrand().Protocol.P2PSubprotocol)
+	conn, response, err := dial(t, server, code, protocol.DefaultBrand().Protocol.P2PSubprotocolV2)
 	if err != nil {
 		status := 0
 		if response != nil {
@@ -121,38 +122,12 @@ func join(t *testing.T, conn *websocket.Conn, role string, transports []string) 
 
 func pair(t *testing.T, server *httptest.Server, code string) (*websocket.Conn, *websocket.Conn, peerproto.Relay, peerproto.Relay) {
 	t.Helper()
-	creator := mustDial(t, server, code)
-	joiner := mustDial(t, server, code)
-	join(t, creator, peerproto.RoleCreator, []string{"ice-quic"})
-	join(t, joiner, peerproto.RoleJoiner, []string{"ice-quic"})
-	creatorJoined := readJSON[peerproto.Joined](t, creator)
-	joinerJoined := readJSON[peerproto.Joined](t, joiner)
-	if creatorJoined.Role != peerproto.RoleCreator || joinerJoined.Role != peerproto.RoleJoiner {
-		t.Fatalf("roles = %q / %q", creatorJoined.Role, joinerJoined.Role)
-	}
-	if creatorJoined.Peer == "" || joinerJoined.Peer == "" || creatorJoined.Peer == joinerJoined.Peer {
-		t.Fatalf("peer ids = %q / %q", creatorJoined.Peer, joinerJoined.Peer)
-	}
-	if len(creatorJoined.Transports) != 1 || creatorJoined.Transports[0] != "ice-quic" {
-		t.Fatalf("creator transports = %v", creatorJoined.Transports)
-	}
-	creatorRelay := readJSON[peerproto.Relay](t, creator)
-	joinerRelay := readJSON[peerproto.Relay](t, joiner)
-	if creatorRelay.Token == "" || creatorRelay.Token != joinerRelay.Token {
-		t.Fatalf("relay tokens differ")
-	}
-	if creatorRelay.Endpoint != "/api/peer/"+code+"/relay" {
-		t.Fatalf("relay endpoint = %q", creatorRelay.Endpoint)
-	}
-	return creator, joiner, creatorRelay, joinerRelay
+	return pairV2(t, server, code)
 }
 
 func dialRelay(t *testing.T, server *httptest.Server, relay peerproto.Relay) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
-	target := wsURL(server, relay.Endpoint) + "?token=" + url.QueryEscape(relay.Token)
-	return websocket.Dial(context.Background(), target, &websocket.DialOptions{
-		Subprotocols: []string{protocol.DefaultBrand().Protocol.P2PRelaySubprotocol},
-	})
+	return dialRelayV2(t, server, relay)
 }
 
 func mustDialV2(t *testing.T, server *httptest.Server, room string) *websocket.Conn {
@@ -282,16 +257,7 @@ func mustDialRelayV2(t *testing.T, server *httptest.Server, relay peerproto.Rela
 
 func mustDialRelay(t *testing.T, server *httptest.Server, relay peerproto.Relay) *websocket.Conn {
 	t.Helper()
-	conn, response, err := dialRelay(t, server, relay)
-	if err != nil {
-		status := 0
-		if response != nil {
-			status = response.StatusCode
-		}
-		t.Fatalf("relay dial: %v (status %d)", err, status)
-	}
-	t.Cleanup(func() { _ = conn.CloseNow() })
-	return conn
+	return mustDialRelayV2(t, server, relay)
 }
 
 func readBinaryN(t *testing.T, conn *websocket.Conn, size int) []byte {
@@ -321,7 +287,7 @@ func TestJoinSignalAndRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}
-	creator, joiner, creatorRelay, _ := pair(t, server, code)
+	creator, joiner, creatorRelay, joinerRelay := pair(t, server, code)
 
 	offer := `{"type":"offer","transport":"ice-quic","ufrag":"u","pwd":"p","candidates":[]}`
 	writeRawText(t, creator, offer)
@@ -350,7 +316,7 @@ func TestJoinSignalAndRelay(t *testing.T) {
 	}
 
 	relayA := mustDialRelay(t, server, creatorRelay)
-	relayB := mustDialRelay(t, server, creatorRelay)
+	relayB := mustDialRelay(t, server, joinerRelay)
 	// Signaling may detach once the relay is active; the room and relay must
 	// survive.
 	_ = creator.Close(websocket.StatusNormalClosure, "")
@@ -392,9 +358,9 @@ func TestRelayWaitsForBothSidesBeforeForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}
-	_, _, relay, _ := pair(t, server, code)
+	_, _, creatorRelay, joinerRelay := pairV2(t, server, code)
 
-	relayA := mustDialRelay(t, server, relay)
+	relayA := mustDialRelay(t, server, creatorRelay)
 	first := []byte("early-frame")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	if err := relayA.Write(ctx, websocket.MessageBinary, first); err != nil {
@@ -406,7 +372,7 @@ func TestRelayWaitsForBothSidesBeforeForwarding(t *testing.T) {
 	// attaches; the production TLS ClientHello is exactly this pattern.
 	time.Sleep(100 * time.Millisecond)
 
-	relayB := mustDialRelay(t, server, relay)
+	relayB := mustDialRelay(t, server, joinerRelay)
 	if got := readBinaryN(t, relayB, len(first)); !bytes.Equal(got, first) {
 		t.Fatalf("early frame = %q, want %q", got, first)
 	}
@@ -426,7 +392,7 @@ func TestRelayRejectsBadTokenAndOversizeFrame(t *testing.T) {
 	t.Run("bad token", func(t *testing.T) {
 		_, server := newTestServer(t, peerroom.Config{})
 		code, _ := peerproto.NewCode()
-		_, _, relay, _ := pair(t, server, code)
+		_, _, relay, _ := pairV2(t, server, code)
 		bad := relay
 		bad.Token += "00"
 		_, response, err := dialRelay(t, server, bad)
@@ -437,9 +403,9 @@ func TestRelayRejectsBadTokenAndOversizeFrame(t *testing.T) {
 	t.Run("oversize frame", func(t *testing.T) {
 		_, server := newTestServer(t, peerroom.Config{})
 		code, _ := peerproto.NewCode()
-		_, _, relay, _ := pair(t, server, code)
-		relayA := mustDialRelay(t, server, relay)
-		relayB := mustDialRelay(t, server, relay)
+		_, _, creatorRelay, joinerRelay := pairV2(t, server, code)
+		relayA := mustDialRelay(t, server, creatorRelay)
+		relayB := mustDialRelay(t, server, joinerRelay)
 		// The server closes the origin as soon as it reads the frame length;
 		// the origin's write may therefore fail with a broken pipe. The other
 		// relay is the one that observes the 1009 close.
@@ -534,7 +500,7 @@ func TestRoomLimitAndManagerClose(t *testing.T) {
 	if status := readClose(t, first); status != websocket.StatusGoingAway {
 		t.Fatalf("close status = %d, want %d", status, websocket.StatusGoingAway)
 	}
-	if manager.ValidRelay(peerproto.VersionV1, codeA, strings.Repeat("0", 64)) {
+	if manager.ValidRelay(peerproto.VersionV2, codeA, strings.Repeat("0", 64)) {
 		t.Fatal("ValidRelay accepted a closed manager")
 	}
 }
@@ -589,19 +555,6 @@ func TestOversizeSignalFrame(t *testing.T) {
 	}
 }
 
-func TestAcceptsLegacySignalingSubprotocol(t *testing.T) {
-	_, server := newTestServer(t, peerroom.Config{})
-	code, _ := peerproto.NewCode()
-	conn, response, err := dial(t, server, code, protocol.DefaultBrand().Protocol.P2PLegacySubprotocol)
-	if err != nil {
-		if response != nil {
-			t.Fatalf("legacy upgrade: %v (HTTP %d)", err, response.StatusCode)
-		}
-		t.Fatalf("legacy upgrade: %v", err)
-	}
-	_ = conn.CloseNow()
-}
-
 func TestV2PairUsesDistinctRoleTokensAndHeader(t *testing.T) {
 	_, server := newTestServer(t, peerroom.Config{})
 	room, err := peerproto.NewCode()
@@ -624,24 +577,6 @@ func TestV2PairUsesDistinctRoleTokensAndHeader(t *testing.T) {
 	}
 	_ = relayA.Close(websocket.StatusNormalClosure, "")
 	_ = relayB.Close(websocket.StatusNormalClosure, "")
-}
-
-func TestV1V2RoomsDoNotShareNamespace(t *testing.T) {
-	_, server := newTestServer(t, peerroom.Config{})
-	room, err := peerproto.NewCode()
-	if err != nil {
-		t.Fatalf("new code: %v", err)
-	}
-	// The same opaque path string must not join a v1 and a v2 room.
-	v1Creator := mustDial(t, server, room)
-	join(t, v1Creator, peerproto.RoleCreator, []string{"ice-quic"})
-	v2Creator, v2Joiner, _, _ := pairV2(t, server, room)
-	if v2Creator == nil || v2Joiner == nil {
-		t.Fatal("v2 room did not pair alongside the v1 room")
-	}
-	_ = v1Creator.Close(websocket.StatusNormalClosure, "")
-	_ = v2Creator.Close(websocket.StatusNormalClosure, "")
-	_ = v2Joiner.Close(websocket.StatusNormalClosure, "")
 }
 
 func TestV2RoomCannotBeReused(t *testing.T) {
@@ -701,5 +636,28 @@ func TestV3RoomCannotBeReused(t *testing.T) {
 	value := readJSON[peerproto.PeerError](t, conn)
 	if value.Code != peerproto.CodeRoomExpired {
 		t.Fatalf("reused v3 room error = %+v", value)
+	}
+}
+
+func TestPeerRoomDoesNotLogNameplateOrSecret(t *testing.T) {
+	var logs bytes.Buffer
+	logging.InitWith(&logs, logging.FormatText, "", "", logging.ParseFilter("debug"))
+	t.Cleanup(func() {
+		logging.InitWith(os.Stderr, logging.FormatText, "", "", logging.ParseFilter("info"))
+	})
+	code, err := peerproto.NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	nameplate, secret, err := peerproto.ParseCodeV3(code)
+	if err != nil {
+		t.Fatalf("parse code: %v", err)
+	}
+	_, server := newTestServer(t, peerroom.Config{})
+	creator, joiner, _, _ := pairV3(t, server, nameplate)
+	_ = creator.Close(websocket.StatusNormalClosure, "")
+	_ = joiner.Close(websocket.StatusNormalClosure, "")
+	if strings.Contains(logs.String(), nameplate) || strings.Contains(logs.String(), secret) {
+		t.Fatalf("P2P logs leaked the nameplate/secret: %q", logs.String())
 	}
 }
