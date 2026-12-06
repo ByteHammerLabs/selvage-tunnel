@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -467,6 +468,13 @@ type BridgeRunner interface {
 // PeerHandler runs the peer-mode signaling and relay sockets after the
 // WebSocket upgrade. It is optional: a nil handler makes /api/peer/** return
 // 503, just as a nil Bridge does on /api/tunnel/**/connect.
+// peerSourceHandler lets a PeerHandler receive the API layer's trusted client
+// address, when one is available, without changing the base interface.
+type peerSourceHandler interface {
+	ConnectWithSource(ctx context.Context, version peerproto.Version, code string, conn net.Conn, source netip.Addr)
+	RelayWithSource(ctx context.Context, version peerproto.Version, code, token string, conn net.Conn, source netip.Addr)
+}
+
 type PeerHandler interface {
 	// Connect runs one signaling socket. code is already percent-decoded.
 	Connect(ctx context.Context, version peerproto.Version, code string, conn net.Conn)
@@ -943,8 +951,24 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 	}
 	upgraded := bufferedConn{Conn: conn, reader: buffered.Reader}
 	handler := a.Peer
+	source := netip.Addr{}
+	if a.Service != nil {
+		if rateLimits := a.Service.Limits(); rateLimits != nil {
+			if client, ok := clientAddress(rateLimits, r); ok {
+				source = client
+			}
+		}
+	}
 	go func() {
 		defer func() { _ = conn.Close() }()
+		if sourced, ok := handler.(peerSourceHandler); ok {
+			if relay {
+				sourced.RelayWithSource(context.Background(), version, code, token, upgraded, source)
+				return
+			}
+			sourced.ConnectWithSource(context.Background(), version, code, upgraded, source)
+			return
+		}
 		if relay {
 			handler.Relay(context.Background(), version, code, token, upgraded)
 			return
