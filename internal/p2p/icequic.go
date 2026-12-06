@@ -46,8 +46,8 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	if len(cfg.Secret) == 0 {
 		return nil, ErrNoSecret
 	}
-	if cfg.Version == VersionV2 && cfg.RoomID == "" {
-		return nil, errors.New("p2p: v2 room ID is required")
+	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && cfg.RoomID == "" {
+		return nil, errors.New("p2p: v2/v3 room ID is required")
 	}
 	cert, err := selfSigned()
 	if err != nil {
@@ -88,6 +88,7 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 			return nil, fmt.Errorf("p2p: direct path was agreed but this side failed: %w", directErr)
 		}
 		// Keep the authenticated relay open on the direct path: it is the
+		// fallback path (T-169) and keeps the server room alive until
 		// Session.Close, avoiding a race with the path exchange and room close.
 		directSession.relayStream = relayStream
 		directSession.relay = relayConn
@@ -281,24 +282,32 @@ func openDirect(ctx context.Context, cfg Config, controlling bool, cert tls.Cert
 		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
 	}
 	tlsState := qconn.ConnectionState().TLS
-	if cfg.Version == VersionV2 && tlsState.NegotiatedProtocol != cfg.ALPN {
+	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && tlsState.NegotiatedProtocol != cfg.ALPN {
 		_ = stream.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, fmt.Errorf("p2p: direct negotiated ALPN %q, want %q", tlsState.NegotiatedProtocol, cfg.ALPN)
 	}
 	var authErr error
-	if cfg.Version == VersionV2 {
+	if cfg.Version == VersionV2 || cfg.Version == VersionV3 {
 		acceptor := cert.Leaf
 		if controlling {
 			acceptor = firstCertificate(tlsState.PeerCertificates)
 		}
-		exporter, err := tlsState.ExportKeyingMaterial(pairingExporterLabelV2, nil, 32)
+		label := pairingExporterLabelV2
+		if cfg.Version == VersionV3 {
+			label = pairingExporterLabelV3
+		}
+		exporter, err := tlsState.ExportKeyingMaterial(label, nil, 32)
 		if err != nil {
 			_ = stream.Close()
 			_ = qconn.CloseWithError(0, "")
 			return nil, fmt.Errorf("p2p: direct TLS exporter: %w", err)
 		}
-		authErr = authenticateV2(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+		if cfg.Version == VersionV3 {
+			authErr = authenticateV3(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+		} else {
+			authErr = authenticateV2(ctx, stream, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+		}
 	} else {
 		authErr = authenticate(ctx, stream, cfg.Secret, cfg.SASDomain, controlling)
 	}
@@ -341,22 +350,30 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 		sas = sasCode(cfg.Secret, cert.Leaf, cfg.SASDomain)
 	}
 	state := conn.ConnectionState()
-	if cfg.Version == VersionV2 && state.NegotiatedProtocol != cfg.ALPN {
+	if (cfg.Version == VersionV2 || cfg.Version == VersionV3) && state.NegotiatedProtocol != cfg.ALPN {
 		_ = conn.Close()
 		return nil, nil, "", fmt.Errorf("p2p: relay negotiated ALPN %q, want %q", state.NegotiatedProtocol, cfg.ALPN)
 	}
 	var authErr error
-	if cfg.Version == VersionV2 {
+	if cfg.Version == VersionV2 || cfg.Version == VersionV3 {
 		acceptor := cert.Leaf
 		if controlling {
 			acceptor = firstCertificate(state.PeerCertificates)
 		}
-		exporter, err := state.ExportKeyingMaterial(pairingExporterLabelV2, nil, 32)
+		label := pairingExporterLabelV2
+		if cfg.Version == VersionV3 {
+			label = pairingExporterLabelV3
+		}
+		exporter, err := state.ExportKeyingMaterial(label, nil, 32)
 		if err != nil {
 			_ = conn.Close()
 			return nil, nil, "", fmt.Errorf("p2p: relay TLS exporter: %w", err)
 		}
-		authErr = authenticateV2(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+		if cfg.Version == VersionV3 {
+			authErr = authenticateV3(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+		} else {
+			authErr = authenticateV2(ctx, conn, cfg.Secret, cfg.SASDomain, cfg.RoomID, controlling, acceptor, exporter)
+		}
 	} else {
 		authErr = authenticate(ctx, conn, cfg.Secret, cfg.SASDomain, controlling)
 	}

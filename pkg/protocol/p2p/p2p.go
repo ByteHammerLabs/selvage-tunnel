@@ -1,10 +1,11 @@
-// Package p2p is the public wire contract for the selvage-tunnel peer mode.
-// It contains the shared wire types and the small v2 signaling AEAD helpers;
-// it does not import the ICE/QUIC transport or the server room implementation.
+// Package p2p is the public wire contract for the selvage-tunnel peer mode
+// (docs/P2P.md). It contains the shared wire types and the small v2 signaling
+// AEAD helpers; it does not import the ICE/QUIC transport or the server room
+// implementation.
 //
 // The v1 tunnel protocol is unchanged: these types live behind the separate
-// subprotocols "selvage-tunnel.p2p.v1" and "selvage-tunnel.p2p.relay.v1". The
-// Legacy names remain accepted as aliases so old peers keep working.
+// subprotocols "strandtunnel.p2p.v1" and "strandtunnel.p2p.relay.v1". The
+// upstream names remain accepted as legacy aliases so old peers keep working.
 package p2p
 
 import (
@@ -28,6 +29,9 @@ const (
 	// VersionV2 separates the rendezvous room ID from the pairing secret and
 	// binds the pairing HMAC to the TLS exporter (see ADR-016).
 	VersionV2 Version = "v2"
+	// VersionV3 uses a one-time random nameplate plus a separate secret, so the
+	// server cannot link sessions through a stable room ID (see ADR-018).
+	VersionV3 Version = "v3"
 )
 
 const (
@@ -152,6 +156,75 @@ func RoleValid(role string) bool {
 
 // RoomIDLabel domain-separates the v2 rendezvous ID from the pairing secret.
 const RoomIDLabel = "opentunnel.p2p.v2:room"
+
+const (
+	// NameplateLength is a 64-bit random nameplate encoded with Crockford
+	// base32 without padding.
+	NameplateLength = 13
+	// CodeV3Length is nameplate + "-" + 128-bit secret.
+	CodeV3Length = NameplateLength + 1 + CodeLength
+)
+
+// NewNameplate returns a fresh 64-bit one-time nameplate.
+func NewNameplate() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	encoding := base32.NewEncoding(CodeAlphabet).WithPadding(base32.NoPadding)
+	return encoding.EncodeToString(raw[:]), nil
+}
+
+// ValidNameplate reports whether nameplate is a canonical v3 nameplate.
+func ValidNameplate(nameplate string) bool {
+	if len(nameplate) != NameplateLength {
+		return false
+	}
+	for index := 0; index < len(nameplate); index++ {
+		if !isCodeCharacter(nameplate[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+// NewCodeV3 returns nameplate-secret. The server sees only the nameplate; the
+// 128-bit secret is the pairing key.
+func NewCodeV3() (string, error) {
+	nameplate, err := NewNameplate()
+	if err != nil {
+		return "", err
+	}
+	secret, err := NewCode()
+	if err != nil {
+		return "", err
+	}
+	return nameplate + "-" + secret, nil
+}
+
+// ParseCodeV3 splits a v3 code into its public nameplate and secret. Error
+// messages never include the code.
+func ParseCodeV3(code string) (string, string, error) {
+	if len(code) != CodeV3Length || code[NameplateLength] != '-' {
+		return "", "", errors.New("p2p: invalid v3 room code")
+	}
+	nameplate, secret := code[:NameplateLength], code[NameplateLength+1:]
+	if !ValidNameplate(nameplate) || !ValidCode(secret) {
+		return "", "", errors.New("p2p: invalid v3 room code")
+	}
+	return nameplate, secret, nil
+}
+
+// ValidCodeV3 reports whether code is a canonical v3 room code.
+func ValidCodeV3(code string) bool {
+	_, _, err := ParseCodeV3(code)
+	return err == nil
+}
+
+// SignalKeyV3 derives the v3 signaling AEAD key from the secret and nameplate.
+func SignalKeyV3(secret, nameplate string) [32]byte {
+	return sha256.Sum256([]byte("opentunnel.p2p.v3:signal:" + nameplate + ":" + secret))
+}
 
 // RoomID derives the v2 rendezvous ID from a room code. The server only sees
 // this value; the code itself remains the pairing secret and never leaves the

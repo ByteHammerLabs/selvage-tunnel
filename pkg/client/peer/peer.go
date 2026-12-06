@@ -3,6 +3,7 @@
 // It is a subpackage of pkg/client so the core client neither imports ICE/QUIC
 // nor links the peer stack. The first version exposes a single reliable byte
 // stream over stdio: Host creates a room, Join joins it, and Pump copies
+// stdin/stdout until EOF. See docs/P2P.md §9.
 package peer
 
 import (
@@ -36,6 +37,9 @@ type Config struct {
 	// LegacyPairing forces the v1 pairing protocol. v1 is not blind against a
 	// malicious signaling/relay server; use it only for old peers.
 	LegacyPairing bool
+	// V2Pairing uses the v2 pairing protocol with a 26-character code. It is
+	// a transition mode for servers that do not support v3 yet.
+	V2Pairing bool
 	// ExpectedSAS, when non-empty, requires the derived six-digit SAS to match.
 	// Both peers exchange it out of band, so a code-leaking control plane
 	// cannot silently impersonate a peer.
@@ -45,8 +49,11 @@ type Config struct {
 	net transport.Net
 }
 
-// NewCode returns a fresh 26-character room code.
+// NewCode returns a fresh 26-character v2 room code.
 func NewCode() (string, error) { return peerproto.NewCode() }
+
+// NewCodeV3 returns a fresh nameplate-secret v3 room code.
+func NewCodeV3() (string, error) { return peerproto.NewCodeV3() }
 
 // Host creates the creator side of a room and returns the established session.
 // The caller prints code to a data-free channel (stderr) before calling Host;
@@ -64,8 +71,8 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	if cfg.Client == nil {
 		return nil, errors.New("peer: client is required")
 	}
-	if !peerproto.ValidCode(code) {
-		return nil, errors.New("peer: invalid room code")
+	if cfg.V2Pairing && cfg.LegacyPairing {
+		return nil, errors.New("peer: v2 and v1 pairing are mutually exclusive")
 	}
 	urls, err := parseSTUN(cfg.STUN)
 	if err != nil {
@@ -75,20 +82,42 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	if transports == nil {
 		transports = []string{p2p.TransportICEQUIC}
 	}
-	version := p2p.VersionV2
-	roomID, err := peerproto.RoomID(code)
-	if err != nil {
-		return nil, fmt.Errorf("peer: deriving the room ID: %w", err)
-	}
-	alpn := cfg.Client.Brand().Protocol.P2PALPNV2
-	sasDomain := cfg.Client.Brand().Protocol.P2PSASDomainV2
-	if cfg.LegacyPairing {
+	version := p2p.VersionV3
+	var roomID, secret string
+	var alpn, sasDomain string
+	switch {
+	case cfg.LegacyPairing:
+		if !peerproto.ValidCode(code) {
+			return nil, errors.New("peer: invalid room code")
+		}
 		version = p2p.VersionV1
 		roomID = code
+		secret = code
 		alpn = cfg.Client.Brand().Protocol.P2PALPN
 		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomain
+	case cfg.V2Pairing:
+		if !peerproto.ValidCode(code) {
+			return nil, errors.New("peer: invalid room code")
+		}
+		version = p2p.VersionV2
+		roomID, err = peerproto.RoomID(code)
+		if err != nil {
+			return nil, fmt.Errorf("peer: deriving the room ID: %w", err)
+		}
+		secret = code
+		alpn = cfg.Client.Brand().Protocol.P2PALPNV2
+		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomainV2
+	default:
+		nameplate, parsedSecret, err := peerproto.ParseCodeV3(code)
+		if err != nil {
+			return nil, errors.New("peer: invalid room code")
+		}
+		roomID = nameplate
+		secret = parsedSecret
+		alpn = cfg.Client.Brand().Protocol.P2PALPNV3
+		sasDomain = cfg.Client.Brand().Protocol.P2PSASDomainV3
 	}
-	signaler, err := dialSignaler(ctx, cfg.Client, roomID, code, creator, transports, version)
+	signaler, err := dialSignaler(ctx, cfg.Client, roomID, secret, creator, transports, version)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +126,7 @@ func open(ctx context.Context, cfg Config, code string, creator bool) (*Session,
 	config := p2p.Config{
 		Signal:       signaler,
 		Relay:        relay,
-		Secret:       []byte(code),
+		Secret:       []byte(secret),
 		URLs:         urls,
 		DirectBudget: cfg.DirectBudget,
 		PortMin:      cfg.PortMin,

@@ -1,5 +1,6 @@
 // Package p2p is the optional peer-to-peer transport for selvage-tunnel.
 //
+// It implements the transport side of docs/P2P.md. The first transport is
 // "ice-quic": ICE (pion/ice) over STUN, QUIC (quic-go), and a pairing HMAC.
 // The v1 relay is never replaced: callers provide a RelayDialer, the session is
 // relay-first, and a failed direct path falls back to the relay.
@@ -32,10 +33,14 @@ import (
 )
 
 const (
+	// TransportICEQUIC is the first transport name in docs/P2P.md.
 	TransportICEQUIC = "ice-quic"
 	// pairingExporterLabelV2 is the RFC 5705 exporter label used to bind the
 	// v2 pairing proof to the TLS session.
 	pairingExporterLabelV2 = "EXPORTER-opentunnel-p2p-v2"
+	// pairingExporterLabelV3 is the v3 equivalent; the v3 transcript also binds
+	// the one-time nameplate.
+	pairingExporterLabelV3 = "EXPORTER-opentunnel-p2p-v3"
 )
 
 // Version is the pairing protocol version.
@@ -47,6 +52,8 @@ const (
 	// VersionV2 separates the rendezvous ID from the secret and binds the
 	// pairing HMAC to the TLS exporter.
 	VersionV2 = peerproto.VersionV2
+	// VersionV3 uses a one-time nameplate plus a separate secret.
+	VersionV3 = peerproto.VersionV3
 )
 
 // Errors returned by the transport.
@@ -68,6 +75,7 @@ type Offer struct {
 }
 
 // Signaler is the room-side signaling for one peer session. The server room
+// implementation (T-167) and tests implement it; the transport never opens a
 // rendezvous itself.
 type Signaler interface {
 	// Exchange publishes the local offer and returns the peer's offer.
@@ -113,16 +121,22 @@ type Config struct {
 func (c Config) withProtocolDefaults() Config {
 	brand := protocol.DefaultBrand()
 	if c.ALPN == "" {
-		if c.Version == VersionV2 {
+		switch c.Version {
+		case VersionV3:
+			c.ALPN = brand.Protocol.P2PALPNV3
+		case VersionV2:
 			c.ALPN = brand.Protocol.P2PALPNV2
-		} else {
+		default:
 			c.ALPN = brand.Protocol.P2PALPN
 		}
 	}
 	if c.SASDomain == "" {
-		if c.Version == VersionV2 {
+		switch c.Version {
+		case VersionV3:
+			c.SASDomain = brand.Protocol.P2PSASDomainV3
+		case VersionV2:
 			c.SASDomain = brand.Protocol.P2PSASDomainV2
-		} else {
+		default:
 			c.SASDomain = brand.Protocol.P2PSASDomain
 		}
 	}
@@ -184,6 +198,7 @@ func (s *Session) DirectStream() Stream {
 }
 
 // RelayStream returns the paired relay TLS stream. A direct session keeps it as
+// a standby (T-169); a relay-only session returns its active stream.
 func (s *Session) RelayStream() Stream {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -439,6 +454,106 @@ func authenticateV2(ctx context.Context, stream Stream, secret []byte, domain, r
 		return err
 	}
 	transcript := pairingTranscriptV2(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
+	proof := pairingMAC(key, "acceptor", transcript[:], nil)
+	if _, err := stream.Write(proof[:]); err != nil {
+		return err
+	}
+	var got [32]byte
+	if _, err := io.ReadFull(stream, got[:]); err != nil {
+		return err
+	}
+	want := pairingMAC(key, "dialer", transcript[:], nil)
+	if !hmac.Equal(got[:], want[:]) {
+		return ErrAuthFailed
+	}
+	return nil
+}
+
+// pairingKeyV3 derives the v3 pairing key from the separate 128-bit secret.
+func pairingKeyV3(secret []byte, domain string) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write([]byte(":pairing:v3:"))
+	_, _ = h.Write(secret)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// pairingTranscriptV3 binds the one-time nameplate, acceptor certificate,
+// TLS exporter, and both nonces. Unlike v2, the public identifier is not
+// derived from the secret.
+func pairingTranscriptV3(domain, nameplate string, acceptor *x509.Certificate, exporter, dialerNonce, acceptorNonce []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("opentunnel.p2p.v3:transcript"))
+	writePairingField(h, []byte(domain))
+	writePairingField(h, []byte(nameplate))
+	writePairingField(h, acceptor.Raw)
+	writePairingField(h, exporter)
+	writePairingField(h, dialerNonce)
+	writePairingField(h, acceptorNonce)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// authenticateV3 runs the mutual HMAC challenge with the v3 transcript. The
+// signature is intentionally separate from authenticate so v1 wire behavior is
+// untouched.
+func authenticateV3(ctx context.Context, stream Stream, secret []byte, domain, roomID string, controlling bool, acceptor *x509.Certificate, exporter []byte) error {
+	if roomID == "" {
+		return errors.New("p2p: v3 nameplate is empty")
+	}
+	if acceptor == nil {
+		return errors.New("p2p: v3 acceptor certificate is missing")
+	}
+	if len(exporter) == 0 {
+		return errors.New("p2p: v3 TLS exporter is empty")
+	}
+	key := pairingKeyV3(secret, domain)
+	deadline := time.Now().Add(5 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = stream.SetDeadline(deadline)
+	defer func() { _ = stream.SetDeadline(time.Time{}) }()
+
+	var dialerNonce, acceptorNonce [32]byte
+	if controlling {
+		if _, err := rand.Read(dialerNonce[:]); err != nil {
+			return err
+		}
+		if _, err := stream.Write(dialerNonce[:]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(stream, acceptorNonce[:]); err != nil {
+			return err
+		}
+		var got [32]byte
+		if _, err := io.ReadFull(stream, got[:]); err != nil {
+			return err
+		}
+		transcript := pairingTranscriptV3(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
+		want := pairingMAC(key, "acceptor", transcript[:], nil)
+		if !hmac.Equal(got[:], want[:]) {
+			return ErrAuthFailed
+		}
+		reply := pairingMAC(key, "dialer", transcript[:], nil)
+		if _, err := stream.Write(reply[:]); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := io.ReadFull(stream, dialerNonce[:]); err != nil {
+		return err
+	}
+	if _, err := rand.Read(acceptorNonce[:]); err != nil {
+		return err
+	}
+	if _, err := stream.Write(acceptorNonce[:]); err != nil {
+		return err
+	}
+	transcript := pairingTranscriptV3(domain, roomID, acceptor, exporter, dialerNonce[:], acceptorNonce[:])
 	proof := pairingMAC(key, "acceptor", transcript[:], nil)
 	if _, err := stream.Write(proof[:]); err != nil {
 		return err

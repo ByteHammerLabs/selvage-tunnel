@@ -37,7 +37,7 @@ func newPeerServer(t *testing.T) (*httptest.Server, *client.Client) {
 func pair(t *testing.T, transports []string) (*peerclient.Session, *peerclient.Session) {
 	t.Helper()
 	_, apiClient := newPeerServer(t)
-	code, err := peerclient.NewCode()
+	code, err := peerclient.NewCodeV3()
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}
@@ -52,6 +52,11 @@ func pairCode(t *testing.T, apiClient *client.Client, code string, transports []
 		DirectBudget:  10 * time.Second,
 		LegacyPairing: legacy,
 	}
+	return pairWithConfig(t, code, config)
+}
+
+func pairWithConfig(t *testing.T, code string, config peerclient.Config) (*peerclient.Session, *peerclient.Session) {
+	t.Helper()
 	type result struct {
 		session *peerclient.Session
 		err     error
@@ -173,6 +178,23 @@ func TestPeerLegacyPairing(t *testing.T) {
 	exchange(t, host, join)
 }
 
+func TestPeerV2Pairing(t *testing.T) {
+	_, apiClient := newPeerServer(t)
+	code, err := peerclient.NewCode()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	config := peerclient.Config{
+		Client:       apiClient,
+		Transports:   []string{},
+		DirectBudget: 10 * time.Second,
+		V2Pairing:    true,
+	}
+	host, join := pairWithConfig(t, code, config)
+	checkSAS(t, host, join)
+	exchange(t, host, join)
+}
+
 type recordedPeerRequest struct {
 	path          string
 	query         string
@@ -228,6 +250,46 @@ func TestPeerV2DoesNotLeakCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("room id: %v", err)
 	}
+	config := peerclient.Config{
+		Client:       apiClient,
+		Transports:   []string{},
+		DirectBudget: 10 * time.Second,
+		V2Pairing:    true,
+	}
+	host, join := pairWithConfig(t, code, config)
+	checkSAS(t, host, join)
+	exchange(t, host, join)
+	requests := recorder.requests()
+	sawRoom, sawRelayAuth := false, false
+	for _, request := range requests {
+		if strings.Contains(request.path, code) || strings.Contains(request.query, code) {
+			t.Fatalf("request leaked the v2 code: %+v", request)
+		}
+		if strings.Contains(request.path, roomID) {
+			sawRoom = true
+		}
+		if strings.Contains(request.path, "/relay") {
+			if request.authorization == "" || strings.Contains(request.query, "token=") {
+				t.Fatalf("v2 relay token handling is wrong: %+v", request)
+			}
+			sawRelayAuth = true
+		}
+	}
+	if !sawRoom || !sawRelayAuth {
+		t.Fatalf("v2 recorder = %+v", requests)
+	}
+}
+
+func TestPeerV3DoesNotLeakCode(t *testing.T) {
+	_, apiClient, recorder := newRecordedPeerServer(t)
+	code, err := peerclient.NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	nameplate, secret, err := peerproto.ParseCodeV3(code)
+	if err != nil {
+		t.Fatalf("parse code: %v", err)
+	}
 	host, join := pairCode(t, apiClient, code, []string{}, false)
 	checkSAS(t, host, join)
 	exchange(t, host, join)
@@ -235,33 +297,34 @@ func TestPeerV2DoesNotLeakCode(t *testing.T) {
 	requests := recorder.requests()
 	sawRoom, sawRelayAuth := false, false
 	for _, request := range requests {
-		if strings.Contains(request.path, code) || strings.Contains(request.query, code) {
-			t.Fatalf("request leaked the pairing code: %+v", request)
+		if strings.Contains(request.path, secret) || strings.Contains(request.query, secret) ||
+			strings.Contains(request.path, code) || strings.Contains(request.query, code) {
+			t.Fatalf("request leaked the pairing secret: %+v", request)
 		}
-		if strings.Contains(request.path, roomID) {
+		if strings.Contains(request.path, nameplate) {
 			sawRoom = true
 		}
 		if strings.Contains(request.path, "/relay") {
 			if request.authorization == "" {
-				t.Fatalf("v2 relay request has no Authorization header: %+v", request)
+				t.Fatalf("v3 relay request has no Authorization header: %+v", request)
 			}
 			if strings.Contains(request.query, "token=") {
-				t.Fatalf("v2 relay request leaked the token in the query: %+v", request)
+				t.Fatalf("v3 relay request leaked the token in the query: %+v", request)
 			}
 			sawRelayAuth = true
 		}
 	}
 	if !sawRoom {
-		t.Fatalf("no request contained the derived room ID %q: %+v", roomID, requests)
+		t.Fatalf("no request contained the nameplate %q: %+v", nameplate, requests)
 	}
 	if !sawRelayAuth {
-		t.Fatalf("no v2 relay request was recorded: %+v", requests)
+		t.Fatalf("no v3 relay request was recorded: %+v", requests)
 	}
 }
 
 func TestPeerRejectsWrongExpectedSAS(t *testing.T) {
 	_, apiClient := newPeerServer(t)
-	code, err := peerclient.NewCode()
+	code, err := peerclient.NewCodeV3()
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}

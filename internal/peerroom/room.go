@@ -168,7 +168,7 @@ func (r *room) validRelay(token string) bool {
 	if r.closed {
 		return false
 	}
-	if r.version == peerproto.VersionV2 {
+	if r.version == peerproto.VersionV2 || r.version == peerproto.VersionV3 {
 		return (r.relay[0] == nil && tokenEqual(token, r.relayTokens[0])) ||
 			(r.relay[1] == nil && tokenEqual(token, r.relayTokens[1]))
 	}
@@ -182,7 +182,7 @@ func (r *room) attachRelay(relay *relayPeer, token string) error {
 		return errClosed
 	}
 	var slot int
-	if r.version == peerproto.VersionV2 {
+	if r.version == peerproto.VersionV2 || r.version == peerproto.VersionV3 {
 		switch {
 		case r.relay[0] == nil && tokenEqual(token, r.relayTokens[0]):
 			slot = 0

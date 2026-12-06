@@ -869,13 +869,10 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 	if a.Peer == nil {
 		return unavailable(errors.New("peer rooms are not available"))
 	}
-	if !peerproto.ValidCode(code) {
-		return TextResponse(http.StatusNotFound, "Peer room not found")
-	}
 	protocolConfig := a.brand().Protocol
-	candidates := []string{protocolConfig.P2PSubprotocolV2}
+	candidates := []string{protocolConfig.P2PSubprotocolV3, protocolConfig.P2PSubprotocolV2}
 	if relay {
-		candidates = []string{protocolConfig.P2PRelaySubprotocolV2}
+		candidates = []string{protocolConfig.P2PRelaySubprotocolV3, protocolConfig.P2PRelaySubprotocolV2}
 	}
 	if a.PeerAllowV1 {
 		if relay {
@@ -887,12 +884,22 @@ func (a *App) peerUpgrade(w http.ResponseWriter, r *http.Request, code string, r
 	expected := "Expected " + strings.Join(candidates, " or ") + " WebSocket subprotocol"
 	chosen := selectSubprotocol(r, candidates...)
 	version := peerproto.VersionV1
-	if chosen == protocolConfig.P2PSubprotocolV2 || chosen == protocolConfig.P2PRelaySubprotocolV2 {
+	switch chosen {
+	case protocolConfig.P2PSubprotocolV3, protocolConfig.P2PRelaySubprotocolV3:
+		version = peerproto.VersionV3
+	case protocolConfig.P2PSubprotocolV2, protocolConfig.P2PRelaySubprotocolV2:
 		version = peerproto.VersionV2
+	}
+	if version == peerproto.VersionV3 {
+		if !peerproto.ValidNameplate(code) {
+			return TextResponse(http.StatusNotFound, "Peer room not found")
+		}
+	} else if !peerproto.ValidCode(code) {
+		return TextResponse(http.StatusNotFound, "Peer room not found")
 	}
 	token := ""
 	if relay {
-		if version == peerproto.VersionV2 {
+		if version == peerproto.VersionV2 || version == peerproto.VersionV3 {
 			token = bearerToken(r.Header.Get("Authorization"))
 		} else {
 			token = r.URL.Query().Get("token")

@@ -135,7 +135,7 @@ func newVNetServer(t *testing.T) (*httptest.Server, *client.Client) {
 
 func vnetPair(t *testing.T, apiClient *client.Client, lab *vnetLab, transports []string, budget time.Duration) (*Session, *Session) {
 	t.Helper()
-	code, err := NewCode()
+	code, err := NewCodeV3()
 	if err != nil {
 		t.Fatalf("new code: %v", err)
 	}

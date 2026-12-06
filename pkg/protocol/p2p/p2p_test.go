@@ -201,3 +201,65 @@ func TestRoomIDIsStableAndHidden(t *testing.T) {
 		t.Fatalf("room id = %q / %q (code %q)", first, second, code)
 	}
 }
+
+func TestCodeV3SeparatesNameplateAndSecret(t *testing.T) {
+	code, err := NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	if len(code) != CodeV3Length {
+		t.Fatalf("code length = %d, want %d", len(code), CodeV3Length)
+	}
+	nameplate, secret, err := ParseCodeV3(code)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !ValidNameplate(nameplate) || !ValidCode(secret) {
+		t.Fatalf("nameplate/secret = %q/%q", nameplate, secret)
+	}
+	if nameplate == secret || code == nameplate {
+		t.Fatalf("nameplate/secret not separated: %q", code)
+	}
+	for _, bad := range []string{
+		"short",
+		nameplate,
+		nameplate + "-short",
+		nameplate + "-" + strings.Repeat("i", CodeLength),
+		strings.ToUpper(code),
+		strings.Repeat("0", CodeV3Length),
+	} {
+		if ValidCodeV3(bad) {
+			t.Fatalf("invalid v3 code accepted: %q", bad)
+		}
+	}
+}
+
+func TestSignalSealV3UsesSeparateSecret(t *testing.T) {
+	code, err := NewCodeV3()
+	if err != nil {
+		t.Fatalf("new code: %v", err)
+	}
+	nameplate, secret, err := ParseCodeV3(code)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	key := SignalKeyV3(secret, nameplate)
+	plaintext := []byte(`{"ufrag":"ufrag-secret","pwd":"pwd-secret","candidates":["192.0.2.10:5000"]}`)
+	sealed, err := SealSignal(key, plaintext)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	for _, value := range []string{"ufrag-secret", "pwd-secret", "192.0.2.10"} {
+		if bytes.Contains(sealed, []byte(value)) {
+			t.Fatalf("sealed payload leaked %q", value)
+		}
+	}
+	opened, err := OpenSignal(key, sealed)
+	if err != nil || !bytes.Equal(opened, plaintext) {
+		t.Fatalf("open = %q, %v", opened, err)
+	}
+	wrong := SignalKeyV3(strings.Repeat("0", CodeLength), nameplate)
+	if _, err := OpenSignal(wrong, sealed); err == nil {
+		t.Fatal("wrong v3 secret decrypted the payload")
+	}
+}

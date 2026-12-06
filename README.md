@@ -152,14 +152,16 @@ without it they skip explicitly.
 - The server stores CSRs for renewal, not tenant private keys.
 - Visitor identity comes from the bridge `open.peer` message or a trusted PROXY
   header; HTTP forwarding headers are not trusted.
-- P2P v2 (the default) encrypts offer/answer metadata with a code-derived AEAD,
-  binds the pairing HMAC to the TLS exporter, and falls back without exposing
-  plaintext to the relay. The server accepts only v2; P2P v1 is legacy for old
-  servers and is not blind against a malicious control plane.
-- P2P v2 hides ICE credentials/candidates from the server, but the server still
-  sees connection source IPs, timing, and frame sizes. Use `--relay-only`/TURN or
-  a proxy when IP privacy matters. `--sas <6 digits>` can require an out-of-band
-  SAS comparison.
+- P2P v3 (the default) uses one-time `nameplate-secret` codes: the server sees
+  only the 13-character nameplate, never the secret, and a closed nameplate cannot
+  be reused. P2P v2 is a 26-character transition mode (`--v2-pairing`); P2P v1 is
+  legacy for old servers and is not blind against a malicious control plane.
+- P2P v3/v2 encrypt offer/answer metadata with a code-derived AEAD and bind the
+  pairing HMAC to the TLS exporter. The server still sees connection source IPs,
+  timing, and frame sizes. Use `--relay-only`/TURN or a proxy when IP privacy
+  matters. `--sas <6 digits>` can require an out-of-band SAS comparison.
+- Blind Peer P0 is in progress: v3 one-time pairing is implemented; Ed25519
+  identity/TOFU, metadata log redaction, and P2P v1 removal are pending.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 
@@ -168,9 +170,8 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment notes.
 - v1 bridge subprotocol: `opentunnel`.
 - The default product profile is `selvage-tunnel`; an `opentunnel` compatibility
   profile preserves the v1 wire names where interoperability requires them.
-- P2P peer mode is additive and optional; v2 is the default and the new server
-  only accepts v2. v1 is legacy for old servers. Anonymous visitors always use
-  the relay.
+- P2P peer mode is additive and optional; v3 is the default, v2 is a transition
+  mode, and v1 is legacy for old servers. Anonymous visitors always use the relay.
 
 ## License
 
