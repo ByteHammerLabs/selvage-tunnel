@@ -49,7 +49,7 @@ func Import(ctx context.Context, st Store, clk clock.Clock, domain string, file 
 		alarm := alarmMillis(entry.Alarm)
 		outcome, err := st.ImportTunnel(ctx, *tunnel, alarm, force, clk.NowMS())
 		if err != nil {
-			return ImportSummary{}, err
+			return summary, err
 		}
 		switch outcome {
 		case store.ImportUpdated:

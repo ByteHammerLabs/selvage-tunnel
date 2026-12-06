@@ -222,6 +222,7 @@ type Store interface {
 	AttachSnapshot(ctx context.Context, id string, limit time.Duration) (*AttachSnapshot, error)
 	SaveTunnel(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64) (uint64, error)
 	SaveTunnelOwned(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64, certificateID string, owner string) (uint64, error)
+	SaveTunnelWithAlarm(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64, alarm *uint64, certificateID string, owner string) (uint64, error)
 	PutTunnel(ctx context.Context, tunnel *record.StoredTunnel, now uint64) error
 	Alarm(ctx context.Context, id string) (*uint64, error)
 	SetAlarm(ctx context.Context, id string, at *uint64) error

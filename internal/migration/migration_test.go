@@ -41,16 +41,17 @@ func sampleRecordJSON(id string) string {
 
 // fakeStore is a programmable migration.Store: pages come from the test and import outcomes are returned in order.
 type fakeStore struct {
-	pages      [][]store.ExportRow
-	pageCalls  int
-	pageErr    error
-	pageErrAt  int
-	outcomes   []store.ImportOutcome
-	imports    []record.StoredTunnel
-	alarms     []*uint64
-	forces     []bool
-	importErr  error
-	importCall int
+	pages       [][]store.ExportRow
+	pageCalls   int
+	pageErr     error
+	pageErrAt   int
+	outcomes    []store.ImportOutcome
+	imports     []record.StoredTunnel
+	alarms      []*uint64
+	forces      []bool
+	importErr   error
+	importErrAt int
+	importCall  int
 }
 
 func (f *fakeStore) ExportPage(_ context.Context, after *string, limit int) ([]store.ExportRow, error) {
@@ -77,7 +78,7 @@ func (f *fakeStore) ImportTunnel(
 	now uint64,
 ) (store.ImportOutcome, error) {
 	f.importCall++
-	if f.importErr != nil {
+	if f.importErr != nil && (f.importErrAt == 0 || f.importCall == f.importErrAt) {
 		return store.ImportInserted, f.importErr
 	}
 	f.imports = append(f.imports, tunnel)
@@ -380,3 +381,22 @@ func stringPtr(value string) *string { return &value }
 func uint64Ptr(value uint64) *uint64 { return &value }
 
 func floatPtr(value float64) *float64 { return &value }
+
+func TestImportReturnsWrittenIDsOnPartialFailure(t *testing.T) {
+	fake := &fakeStore{
+		outcomes:    []store.ImportOutcome{store.ImportInserted},
+		importErr:   errors.New("deadlock"),
+		importErrAt: 2,
+	}
+	file := ExportFile{Version: 1, Records: []ExportedRecord{
+		{Record: tunnelPtr(sampleTunnel("a"))},
+		{Record: tunnelPtr(sampleTunnel("b"))},
+	}}
+	summary, err := Import(context.Background(), fake, exportClock(), "example.com", file, false)
+	if err == nil || err.Error() != "deadlock" {
+		t.Fatalf("import error = %v, want deadlock", err)
+	}
+	if len(summary.IDs) != 1 || summary.IDs[0] != "a" {
+		t.Fatalf("ids = %v, want [a]", summary.IDs)
+	}
+}
