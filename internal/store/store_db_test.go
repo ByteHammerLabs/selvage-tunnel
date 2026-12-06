@@ -140,6 +140,15 @@ func TestImportsKeepLocalChangesAndBumpRevisions(t *testing.T) {
 	if alarm, err := store.Alarm(ctx, "abcdefghijkl"); err != nil || alarm == nil || *alarm != 5 {
 		t.Fatalf("alarm = (%v, %v), want 5", alarm, err)
 	}
+	if outcome := importTunnel(tunnel, pointer(uint64(7)), false, 1); outcome != ImportUpdated {
+		t.Fatalf("import with a new alarm = %v, want updated", outcome)
+	}
+	if alarm, err := store.Alarm(ctx, "abcdefghijkl"); err != nil || alarm == nil || *alarm != 7 {
+		t.Fatalf("alarm after a changed import = (%v, %v), want 7", alarm, err)
+	}
+	if outcome := importTunnel(tunnel, pointer(uint64(7)), false, 1); outcome != ImportUnchanged {
+		t.Fatalf("repeat import with the same alarm = %v, want unchanged", outcome)
+	}
 	changed := tunnel
 	changed.State = protocol.TunnelOnline
 	if outcome := importTunnel(changed, nil, false, 2); outcome != ImportUpdated {
@@ -212,6 +221,24 @@ func TestImportsKeepLocalChangesAndBumpRevisions(t *testing.T) {
 	loaded, err = store.Tunnel(ctx, "pulledthrugh")
 	if err != nil || loaded == nil || loaded.Revision != 1 {
 		t.Fatalf("tunnel = (%v, %v), want revision 1", loaded, err)
+	}
+}
+
+func TestSaveTunnelWithAlarmWritesBothAtomically(t *testing.T) {
+	store := testStore(t)
+	ctx := context.Background()
+	tunnel := testRecord("abcdefghijkl")
+	if revision, err := store.SaveTunnelWithAlarm(ctx, &tunnel, 0, 1, pointer(uint64(5)), "", ""); err != nil || revision != 1 {
+		t.Fatalf("save_tunnel_with_alarm = (%d, %v), want (1, nil)", revision, err)
+	}
+	if alarm, err := store.Alarm(ctx, "abcdefghijkl"); err != nil || alarm == nil || *alarm != 5 {
+		t.Fatalf("alarm = (%v, %v), want 5", alarm, err)
+	}
+	if revision, err := store.SaveTunnelWithAlarm(ctx, &tunnel, 1, 2, pointer(uint64(9)), "", ""); err != nil || revision != 2 {
+		t.Fatalf("second save_tunnel_with_alarm = (%d, %v), want (2, nil)", revision, err)
+	}
+	if alarm, err := store.Alarm(ctx, "abcdefghijkl"); err != nil || alarm == nil || *alarm != 9 {
+		t.Fatalf("alarm = (%v, %v), want 9", alarm, err)
 	}
 }
 

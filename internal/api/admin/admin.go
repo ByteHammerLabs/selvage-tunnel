@@ -66,11 +66,11 @@ func (t TokenAdmin) handleImport(ctx context.Context, app *api.App, query string
 	}
 	force := forceRequested(query)
 	summary, err := migration.Import(ctx, app.Service.Store, app.Service.Clock, app.Service.Domain, file, force)
-	if err != nil {
-		return errorResponse(http.StatusBadRequest, err)
-	}
 	for _, id := range summary.IDs {
 		_ = app.Service.Invalidate(ctx, id)
+	}
+	if err != nil {
+		return errorResponse(http.StatusBadRequest, err)
 	}
 	return api.JSONResponse(http.StatusOK, summary)
 }

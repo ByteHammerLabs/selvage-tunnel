@@ -68,13 +68,11 @@ func (s *Service) updateCertificate(
 				State: input,
 			}
 			renewed.Renewal = nil
-			if err := s.saveCertificate(ctx, state, renewed, certificateID, owner); err != nil {
+			if err := s.saveCertificateWithAlarm(ctx, state, renewed, s.scheduledAlarm(&renewed), certificateID, owner); err != nil {
 				return false, err
 			}
 			s.announce("certificate_changed", tunnelID)
-			if err := s.ScheduleRenewal(ctx, &renewed); err != nil {
-				return false, err
-			}
+			s.alarmSet()
 			s.publish("certificate.renewed", map[string]any{
 				"tunnel_id":      current.ID,
 				"certificate_id": certificateID,
@@ -92,12 +90,11 @@ func (s *Service) updateCertificate(
 			})
 			cleared := current
 			cleared.Renewal = nil
-			if err := s.saveCertificate(ctx, state, cleared, certificateID, owner); err != nil {
+			retryAt := now + RenewalRetryMS
+			if err := s.saveCertificateWithAlarm(ctx, state, cleared, &retryAt, certificateID, owner); err != nil {
 				return false, err
 			}
-			if err := s.setAlarm(ctx, tunnelID, pointer(now+RenewalRetryMS)); err != nil {
-				return false, err
-			}
+			s.alarmSet()
 		default:
 		}
 		return true, nil
@@ -160,6 +157,21 @@ func (s *Service) saveCertificate(ctx context.Context, state *EntryState, rec re
 	return nil
 }
 
+func (s *Service) saveCertificateWithAlarm(ctx context.Context, state *EntryState, rec record.StoredTunnel, alarm *uint64, certificateID, owner string) error {
+	revision, err := s.Store.SaveTunnelWithAlarm(ctx, &rec, state.revision, s.Now(), alarm, certificateID, owner)
+	if err != nil {
+		if errors.Is(err, store.ErrLeaseLost) || errors.Is(err, store.ErrConflict) {
+			state.loaded = false
+			state.record = nil
+			state.revision = 0
+		}
+		return err
+	}
+	state.revision = revision
+	state.record = &rec
+	return nil
+}
+
 // WantsCertificate reports whether the tunnel is still waiting for this certificate: it exists, is not deleted,
 // and the certificate is current or is its renewal.
 func (s *Service) WantsCertificate(ctx context.Context, tunnelID string, certificateID string) (bool, error) {
@@ -190,7 +202,15 @@ func (s *Service) setAlarm(ctx context.Context, id string, at *uint64) error {
 
 // ScheduleRenewal schedules the renewal alarm from the current certificate's expiry.
 func (s *Service) ScheduleRenewal(ctx context.Context, rec *record.StoredTunnel) error {
-	if rec.IsDeleted() {
+	at := s.scheduledAlarm(rec)
+	if at == nil {
+		return nil
+	}
+	return s.setAlarm(ctx, rec.ID, at)
+}
+
+func (s *Service) scheduledAlarm(rec *record.StoredTunnel) *uint64 {
+	if rec == nil || rec.IsDeleted() {
 		return nil
 	}
 	expiryText, ready := rec.ReadyExpiry()
@@ -209,7 +229,7 @@ func (s *Service) ScheduleRenewal(ctx context.Context, rec *record.StoredTunnel)
 	if minimum := s.Now() + clock.MinuteMS; at < minimum {
 		at = minimum
 	}
-	return s.setAlarm(ctx, rec.ID, &at)
+	return &at
 }
 
 // isActive reports whether a tunnel is active: it has a local bridge or connected within ActiveWindowMS.
@@ -285,10 +305,12 @@ func (s *Service) startRenewal(ctx context.Context, state *EntryState, rec recor
 			"renewal":        true,
 			"reason":         "workflow_start",
 		})
-		if err := s.save(ctx, state, rec); err != nil {
+		retryAt := s.Now() + RenewalRetryMS
+		if err := s.saveCertificateWithAlarm(ctx, state, rec, &retryAt, "", ""); err != nil {
 			return err
 		}
-		return s.setAlarm(ctx, rec.ID, pointer(s.Now()+RenewalRetryMS))
+		s.alarmSet()
+		return nil
 	}
 	return nil
 }

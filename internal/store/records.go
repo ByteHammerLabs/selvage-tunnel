@@ -249,6 +249,70 @@ func (s *Postgres) SaveTunnelOwned(ctx context.Context, tunnel *record.StoredTun
 	})
 }
 
+// SaveTunnelWithAlarm writes a tunnel record and its renewal alarm atomically.
+// A non-empty owner fences the write on the certificate job lease.
+func (s *Postgres) SaveTunnelWithAlarm(ctx context.Context, tunnel *record.StoredTunnel, revision uint64, now uint64, alarm *uint64, certificateID string, owner string) (uint64, error) {
+	if err := validateIdentifier("tunnel id", tunnel.ID); err != nil {
+		return 0, err
+	}
+	if owner != "" {
+		if err := validateIdentifier("certificate id", certificateID); err != nil {
+			return 0, err
+		}
+	}
+	stored, err := json.Marshal(tunnel)
+	if err != nil {
+		return 0, fmt.Errorf("encoding a tunnel: %w", err)
+	}
+	deleted, issuing := recordFlags(tunnel)
+	return timed(ctx, s, "save_tunnel_with_alarm", func(ctx context.Context) (uint64, error) {
+		var saved uint64
+		err := s.gorm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if owner != "" {
+				lease := tx.Exec(
+					`UPDATE jobs SET lease_until = $1
+					 WHERE certificate_id = $2 AND lease_owner = $3 AND status = 'pending'`,
+					int64(now)+int64(LeaseMS), certificateID, owner)
+				if lease.Error != nil {
+					return storageError(lease.Error)
+				}
+				if lease.RowsAffected != 1 {
+					return ErrLeaseLost
+				}
+			}
+			value := nullableValue(alarm)
+			if revision == 0 {
+				result := tx.Exec(
+					`INSERT INTO tunnels (id, record, revision, deleted, issuing, alarm_at, updated_at, local_update)
+					 VALUES ($1, $2, 1, $3, $4, $5, $6, 1)`,
+					tunnel.ID, string(stored), flag(deleted), flag(issuing), value, int64(now))
+				if result.Error != nil {
+					if isDuplicate(result.Error) {
+						return ErrConflict
+					}
+					return storageError(result.Error)
+				}
+				saved = 1
+				return nil
+			}
+			result := tx.Exec(
+				`UPDATE tunnels SET record = $1, revision = revision + 1, deleted = $2, issuing = $3,
+				   alarm_at = $4, updated_at = $5, local_update = 1
+				 WHERE id = $6 AND revision = $7`,
+				string(stored), flag(deleted), flag(issuing), value, int64(now), tunnel.ID, int64(revision))
+			if result.Error != nil {
+				return storageError(result.Error)
+			}
+			if result.RowsAffected == 0 {
+				return ErrConflict
+			}
+			saved = revision + 1
+			return nil
+		})
+		return saved, err
+	})
+}
+
 // saveTunnelRow performs the revision-checked insert/update on db.
 func saveTunnelRow(db *gorm.DB, tunnel *record.StoredTunnel, stored []byte, revision uint64, now uint64, deleted, issuing bool) (uint64, error) {
 	if revision == 0 {
@@ -497,8 +561,9 @@ func (s *Postgres) tryImport(ctx context.Context, tunnel *record.StoredTunnel, s
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing string
 		var localUpdate int16
-		row := tx.Raw("SELECT record, local_update FROM tunnels WHERE id = $1 FOR UPDATE", tunnel.ID).Row()
-		if err := row.Scan(&existing, &localUpdate); err != nil {
+		var existingAlarm sql.NullInt64
+		row := tx.Raw("SELECT record, local_update, alarm_at FROM tunnels WHERE id = $1 FOR UPDATE", tunnel.ID).Row()
+		if err := row.Scan(&existing, &localUpdate, &existingAlarm); err != nil {
 			return storageError(err)
 		}
 		switch {
@@ -506,7 +571,18 @@ func (s *Postgres) tryImport(ctx context.Context, tunnel *record.StoredTunnel, s
 			outcome = ImportKeptLocal
 			return nil
 		case existing == stored:
-			outcome = ImportUnchanged
+			if sameAlarm(existingAlarm, alarm) {
+				outcome = ImportUnchanged
+				return nil
+			}
+			result := tx.Exec(
+				`UPDATE tunnels SET alarm_at = $1, updated_at = $2, imported_at = $2, local_update = 0
+				 WHERE id = $3`,
+				nullableValue(alarm), int64(now), tunnel.ID)
+			if result.Error != nil {
+				return storageError(result.Error)
+			}
+			outcome = ImportUpdated
 			return nil
 		}
 		result := tx.Exec(
@@ -524,6 +600,13 @@ func (s *Postgres) tryImport(ctx context.Context, tunnel *record.StoredTunnel, s
 		return ImportInserted, err
 	}
 	return outcome, nil
+}
+
+func sameAlarm(stored sql.NullInt64, alarm *uint64) bool {
+	if alarm == nil {
+		return !stored.Valid
+	}
+	return stored.Valid && uint64(stored.Int64) == *alarm
 }
 
 // ExportPage returns up to limit records with IDs greater than after, plus their renewal alarms, ordered by ID.
