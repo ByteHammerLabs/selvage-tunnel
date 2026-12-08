@@ -234,8 +234,28 @@ func (m *Mesh) Partition(machineID string, cut bool) {
 	known, ok := m.remoteSet.peers[machineID]
 	m.remote.Unlock()
 	if ok {
+		// Remove the subscriber before cancelling: otherwise a Publish racing the
+		// partition can enqueue an event on a link whose peer is already cut off,
+		// and the peer would apply it (the integration test caught this on Linux).
+		m.unsubscribe(known.link)
 		known.cancel()
 	}
+}
+
+// Partitioned reports whether the test-only partition hook currently cuts any peer.
+// Production meshes never set it; cluster reconcile uses it to avoid acting while
+// an integration test holds a partition.
+func (m *Mesh) Partitioned() bool {
+	m.partitioned.Lock()
+	defer m.partitioned.Unlock()
+	return len(m.partitions) > 0
+}
+
+func (m *Mesh) partitionedMachine(machineID string) bool {
+	m.partitioned.Lock()
+	defer m.partitioned.Unlock()
+	_, ok := m.partitions[machineID]
+	return ok
 }
 
 func (m *Mesh) notifyDiscover() {

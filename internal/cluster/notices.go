@@ -26,6 +26,12 @@ func runNotices(svc *service.Service, c *Cluster, stream notices) {
 					// Links come up in batches (startup, partition healing): all links share one check.
 					time.Sleep(reconcileDelay)
 					c.reconcileQueued.Store(false)
+					// A reconcile scheduled before the test-only partition hook must
+					// not run while that partition is active: otherwise it can close a
+					// bridge using the shared database during the partition.
+					if c.Mesh.Partitioned() {
+						return
+					}
 					if err := svc.CloseDeletedTunnels(context.Background()); err != nil {
 						logWarn("checking for deleted tunnels failed", map[string]any{
 							"error": err.Error(),
