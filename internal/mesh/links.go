@@ -374,6 +374,9 @@ func (m *Mesh) linkDown(machine string, link uint64, failure error) {
 
 // apply applies a frame from the peer's current link.
 func (m *Mesh) apply(machine string, link uint64, frame Frame) error {
+	if m.partitionedMachine(machine) {
+		return nil
+	}
 	now := m.now()
 	count, update, err := m.applyFrame(machine, link, frame, now)
 	if err != nil {

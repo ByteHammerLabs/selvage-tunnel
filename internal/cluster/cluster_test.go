@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/api"
 	"github.com/ByteHammerLabs/selvage-tunnel/internal/clock"
@@ -143,6 +144,34 @@ func TestInternalConnectionReleasesPermitOnMeshReject(t *testing.T) {
 	}
 	if released != 1 {
 		t.Fatalf("permit released %d times, want 1", released)
+	}
+}
+
+func TestForwardHeaderErrorClosesStream(t *testing.T) {
+	cluster := testCluster(t, "m1", clock.NewSystem())
+	stream, client := tcpPair(t)
+	defer func() { _ = stream.Close() }()
+	defer func() { _ = client.Close() }()
+	if _, err := client.Write([]byte(cluster.protocol.ForwardMagic + "bad\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	released := 0
+	permit := releaseOnce(func() { released++ })
+	err := cluster.internalConnection(stream, netip.MustParseAddrPort("127.0.0.1:1"), nil, permit)
+	if err == nil {
+		t.Fatal("internalConnection accepted a malformed forward header")
+	}
+	if released != 1 {
+		t.Fatalf("permit released %d times, want 1", released)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+	var buffer [1]byte
+	if _, err := client.Read(buffer[:]); err == nil {
+		t.Fatal("forward stream stayed open after a malformed header")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("forward stream was not closed after a malformed header")
 	}
 }
 

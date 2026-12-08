@@ -96,6 +96,9 @@ func (c *Cluster) internalConnection(
 		permit()
 		return nil
 	}
+	// Forwarded streams are owned here: close them on every validation/error
+	// return, not only after the header/HMAC has been accepted.
+	defer func() { _ = stream.Close() }()
 	line := buffer[len(c.protocol.ForwardMagic):lineEnd]
 	if !validUTF8(line) {
 		permit()
@@ -261,6 +264,13 @@ func writeResponse(w http.ResponseWriter, response *api.Response) {
 // splice copies bidirectionally between the visitor and the forwarding target until both end, either side errors, or the connection is idle too long.
 func splice(accepted relay.Accepted, internal *stdnet.TCPConn, timeouts inet.Timeouts) {
 	visitor := accepted.Conn
+	// Upstream drops both streams when splice returns, which closes the sockets.
+	// Go has no drop, so close them explicitly: a normal two-way half-close must
+	// not leave the visitor/internal pair open (Linux integration leak test).
+	defer func() {
+		_ = visitor.Close()
+		_ = internal.Close()
+	}()
 	if err := inet.Splice(visitor, internal, timeouts); err != nil {
 		logDebug("forwarded connection ended", map[string]any{"error": err.Error()})
 		// The peer machine reset the connection (bridge reset or gone), the visitor reset it, or it was idle too long: reset both sides.
