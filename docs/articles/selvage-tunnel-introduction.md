@@ -328,7 +328,7 @@ server / ACME DNS-01 或本地 CA 签发
 除了 “能用”，这个项目在工程上做了两件比较硬的事：
 
 1. **协议兼容不是靠口头保证**  
-   仓库用上游 inventory、测试向量、193 个上游测试和 818 个符号的逐项对比作为 parity 门禁；Go server、Go client、TypeScript SDK 共用同一套 v1 wire protocol。
+   开发过程中维护上游 inventory、测试向量、193 个上游测试和 818 个符号的逐项对比，作为 parity 门禁；Go server、Go client、TypeScript SDK 共用同一套 v1 wire protocol。
 
 2. **安全边界写进了实现和文档**  
    租户 TLS 不在 server 终止；私钥只在客户端；visitor 身份只信 bridge `open.peer` 或可信 PROXY header；P2P 的 non-claims 明确写在文档里，不把 “看不到内容” 扩大成 “匿名”。
