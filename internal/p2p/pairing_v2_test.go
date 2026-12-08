@@ -282,6 +282,26 @@ func TestPairingTranscriptV3BindsNameplate(t *testing.T) {
 	}
 }
 
+func TestRelayCandidatesPerCandidateBudget(t *testing.T) {
+	goodA, goodB := net.Pipe()
+	cfgA := v2Config(t, nil)
+	cfgA.Relay = func(ctx context.Context) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	cfgA.RelayCandidates = []RelayDialer{func(context.Context) (net.Conn, error) { return goodA, nil }}
+	cfgA.DirectBudget = 100 * time.Millisecond
+	cfgB := v2Config(t, goodB)
+	cfgB.Secret = cfgA.Secret
+	cfgB.RoomID = cfgA.RoomID
+	a, b := openRelayPair(t, cfgA, cfgB)
+	if a.err != nil || b.err != nil {
+		t.Fatalf("per-candidate budget: controlling=%v acceptor=%v", a.err, b.err)
+	}
+	defer func() { _ = a.stream.Close() }()
+	defer func() { _ = b.stream.Close() }()
+}
+
 func TestRelayCandidatesFallbackAfterTLSFailure(t *testing.T) {
 	badA, badB := net.Pipe()
 	_ = badA.Close()

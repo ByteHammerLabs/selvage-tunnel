@@ -69,9 +69,10 @@ func establish(ctx context.Context, cfg Config, controlling bool) (*Session, err
 	var relaySAS, relayPeerIdentity string
 	var relayErr error
 	if cfg.Relay != nil || len(cfg.RelayCandidates) > 0 {
-		relayCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
-		relayStream, relayConn, relaySAS, relayPeerIdentity, relayErr = openRelay(relayCtx, cfg, controlling, cert)
-		cancel()
+		// Each candidate gets its own budget inside openRelay. Wrapping the
+		// whole loop in one timeout would let a hung primary consume the budget
+		// and skip every later candidate (T-210 per-candidate failover).
+		relayStream, relayConn, relaySAS, relayPeerIdentity, relayErr = openRelay(ctx, cfg, controlling, cert)
 	} else {
 		relayErr = ErrNoRelay
 	}
@@ -364,7 +365,9 @@ func openRelay(ctx context.Context, cfg Config, controlling bool, cert tls.Certi
 	}
 	var failures []error
 	for _, dial := range dialers {
-		stream, conn, sas, peerIdentity, err := openRelayCandidate(ctx, cfg, controlling, cert, dial)
+		candidateCtx, cancel := context.WithTimeout(ctx, cfg.directBudget())
+		stream, conn, sas, peerIdentity, err := openRelayCandidate(candidateCtx, cfg, controlling, cert, dial)
+		cancel()
 		if err == nil {
 			return stream, conn, sas, peerIdentity, nil
 		}

@@ -427,12 +427,12 @@ func (s *signaler) relayRequest() (http.Header, []string) {
 // p2p layer runs TLS and pairing authentication per candidate, so a WebSocket
 // that succeeds but fails TLS/auth can fall through to the next one.
 func (s *signaler) relayDialers() []p2p.RelayDialer {
-	targets, _ := relayPoolTargets(s.base, s.relayEndpoint, s.relayURLs)
-	if len(targets) == 0 {
+	targets, configErrs := relayPoolTargets(s.base, s.relayEndpoint, s.relayURLs)
+	if len(targets) == 0 && len(configErrs) == 0 {
 		return nil
 	}
 	headers, subprotocols := s.relayRequest()
-	dialers := make([]p2p.RelayDialer, 0, len(targets))
+	dialers := make([]p2p.RelayDialer, 0, len(targets)+len(configErrs))
 	for _, target := range targets {
 		target := target
 		dialers = append(dialers, func(ctx context.Context) (net.Conn, error) {
@@ -442,6 +442,12 @@ func (s *signaler) relayDialers() []p2p.RelayDialer {
 			}
 			sendKey, recvKey := s.privateKeys()
 			return newRelayConn(conn, s.private, sendKey, recvKey), nil
+		})
+	}
+	for _, configErr := range configErrs {
+		configErr := configErr
+		dialers = append(dialers, func(context.Context) (net.Conn, error) {
+			return nil, configErr
 		})
 	}
 	return dialers
