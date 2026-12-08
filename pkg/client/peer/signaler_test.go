@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -274,6 +275,38 @@ func TestRelayPoolFallsBack(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("relay did not receive the connection")
+	}
+}
+
+func TestRelayDialersIncludesInvalidCandidates(t *testing.T) {
+	control := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(control.Close)
+	base, err := url.Parse(control.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaler := &signaler{
+		base:          base,
+		httpClient:    control.Client(),
+		wire:          protocol.DefaultBrand().Protocol,
+		version:       p2p.VersionV2,
+		relayEndpoint: "/api/peer/room/relay",
+		relayToken:    "secret-token",
+		relayURLs:     []string{"ftp://relay.example.com"},
+	}
+	dialers := signaler.relayDialers()
+	if len(dialers) < 2 {
+		t.Fatalf("dialers = %d, want primary + invalid candidate", len(dialers))
+	}
+	var failures []error
+	for _, dial := range dialers {
+		if _, err := dial(context.Background()); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	joined := errors.Join(failures...)
+	if joined == nil || !strings.Contains(joined.Error(), "unsupported relay URL scheme") {
+		t.Fatalf("joined error = %v, want unsupported relay URL scheme", joined)
 	}
 }
 
