@@ -9,7 +9,7 @@
 
 传统做法是端口映射、公网 IP、反向代理，或者用 ngrok / Cloudflare Tunnel 这类托管隧道。它们很方便，但流量通常要经过第三方，证书和私钥的信任边界也未必符合自托管要求。
 
-**Selvage Tunnel** 是一个自托管的 **blind TLS tunnel**：它把本地或内网服务通过自有域名暴露到公网，同时让租户 TLS 和私钥始终留在客户端。server 只读 TLS ClientHello 和 SNI，转发加密字节，不解密租户流量。
+**Selvage Tunnel** 是一个自托管的 **blind TLS tunnel**：它把本地或内网服务通过自有域名暴露到公网，同时让租户 TLS 和私钥始终留在客户端。对租户隧道，server 只读 TLS ClientHello 和 SNI，转发加密字节，不解密租户流量；只有 API 域名由 server 自己终止 TLS。
 
 项目是独立实现，与 OpenTunnel v1 tunnel/bridge wire protocol 兼容。
 
@@ -127,7 +127,7 @@ flowchart LR
 
 ```text
 1. 访客浏览器连接 demo.example.com:443
-2. server 只读 TLS ClientHello，从 SNI 得到 demo.example.com
+2. 对租户隧道，server 只读 TLS ClientHello，从 SNI 得到 demo.example.com
 3. server 查 route，把这条 TCP 连接转给持有该 tunnel 的客户端
 4. 双方通过 WSS bridge 传二进制帧
 5. 客户端用本地证书和私钥完成 TLS 握手
@@ -173,6 +173,8 @@ https://demo.example.com
 - 客户端用本地证书和私钥完成 TLS 握手；
 - 再把明文请求转发给 `127.0.0.1:3000`。
 
+> 注意：route target 需要能接受**明文 HTTP**。如果 target 只提供 HTTPS，要先在客户端侧加一层本地反向代理，或在 target 前放一个 HTTP 入口。
+
 仓库里有一个可运行的 Go 示例：
 
 ```bash
@@ -208,21 +210,21 @@ https://hooks.example.com  →  127.0.0.1:8080
 
 ### 例 3：外网访问家里的 NAS / 管理页
 
-假设家里 NAS 的管理页是：
+假设家里 NAS 上有一个 HTTP 管理页（或者用本地反向代理把 HTTPS 管理页转成 HTTP）：
 
 ```text
-https://192.168.1.10:5001
+http://192.168.1.10:5000
 ```
 
 你可以在内网机器上运行客户端，把：
 
 ```text
-https://nas.example.com  →  192.168.1.10:5001
+https://nas.example.com  →  192.168.1.10:5000
 ```
 
 映射出去。客户端主动向外建立连接，所以不需要公网 IP，也不需要在路由器上开放入站端口。
 
-NAS 自己的证书和私钥仍然由 NAS/客户端侧管理；Selvage Tunnel 不替它终止租户 TLS。
+注意：route target 需要能接受明文 HTTP。如果 NAS 只提供 HTTPS，不要直接把 target 指向 HTTPS 端口；先在客户端侧用本地反向代理把 HTTPS 转成 HTTP。NAS 自己的证书和私钥仍由 NAS/客户端侧管理；Selvage Tunnel 不替它终止租户 TLS。
 
 ---
 
@@ -335,7 +337,7 @@ server / ACME DNS-01 或本地 CA 签发
 
 ## 六、适合谁
 
-- 需要 **自托管 ngrok / Cloudflare Tunnel 替代品** 的开发者和小团队；
+- 需要 **类似 ngrok / Cloudflare Tunnel 使用场景的自托管入口方案** 的开发者和小团队；
 - 对租户私钥、TLS 终止位置有合规或安全要求的企业；
 - 用 Go 做服务端、用 TypeScript 写工具链的团队；
 - 想在家里/实验室把内网服务安全暴露到公网，但不想开入站端口的人；
