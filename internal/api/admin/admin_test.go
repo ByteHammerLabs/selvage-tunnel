@@ -343,6 +343,22 @@ func TestStatsStoreFailureIsInternalError(t *testing.T) {
 
 func uint64Pointer(value uint64) *uint64 { return &value }
 
+func TestExportRejectsOversizedExport(t *testing.T) {
+	fake := &fakeStore{rows: []store.ExportRow{{ID: "a", Record: sampleTunnel("a")}}}
+	admin, app := testAdmin(t, fake, nil)
+	admin.ExportLimit = 64
+	response := admin.Handle(context.Background(), app, "export", nil)
+	if response.Status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", response.Status)
+	}
+	if response.Stream != nil {
+		t.Fatal("oversized export must not stream a partial body")
+	}
+	if !strings.Contains(string(response.Body), "export exceeds 64 bytes") {
+		t.Fatalf("body = %q", response.Body)
+	}
+}
+
 func TestExportFailureReturns500BeforeBody(t *testing.T) {
 	fake := &fakeStore{exportErr: errors.New("export failed")}
 	admin, app := testAdmin(t, fake, nil)

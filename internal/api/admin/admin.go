@@ -8,6 +8,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -21,12 +22,25 @@ import (
 	selvagenet "github.com/ByteHammerLabs/selvage-tunnel/internal/net"
 )
 
+// DefaultExportLimit caps the temporary admin export file at 1 GiB.
+// Set ExportLimit > 0 to override it (tests/embedders); zero uses this default.
+const DefaultExportLimit int64 = 1 << 30
+
 // TokenAdmin holds only the token hash, never the plaintext token.
 type TokenAdmin struct {
 	// TokenHash is the lowercase hex SHA-256 of ADMIN_TOKEN.
 	TokenHash string
 	// Cluster is the cross-machine view; it is nil for a single machine.
 	Cluster *ClusterInfo
+	// ExportLimit caps the temp export file; zero means DefaultExportLimit.
+	ExportLimit int64
+}
+
+func (t TokenAdmin) exportLimit() int64 {
+	if t.ExportLimit > 0 {
+		return t.ExportLimit
+	}
+	return DefaultExportLimit
 }
 
 // ClusterInfo is the cross-machine snapshot used by /api/admin/stats.
@@ -92,9 +106,15 @@ func (t TokenAdmin) handleExport(ctx context.Context, app *api.App) *api.Respons
 			_ = os.Remove(name)
 		}
 	}()
+	limit := t.exportLimit()
+	var written int64
 	for chunk := range migration.Export(ctx, app.Service.Store, app.Service.Clock, migration.ExportPage) {
 		if chunk.Err != nil {
 			return errorResponse(http.StatusInternalServerError, chunk.Err)
+		}
+		written += int64(len(chunk.Bytes))
+		if written > limit {
+			return errorResponse(http.StatusInternalServerError, fmt.Errorf("export exceeds %d bytes", limit))
 		}
 		if _, err := file.Write(chunk.Bytes); err != nil {
 			return errorResponse(http.StatusInternalServerError, err)

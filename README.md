@@ -8,9 +8,10 @@ only the API domain is terminated on the server.
 This is an independent implementation, wire-compatible with the v1
 tunnel/bridge API.
 
-> **Status: initial public source import.** Go and TypeScript tests are in
-> place, and CI runs both. The architecture below describes the implemented
-> shape.
+> **Status:** public source with Go and TypeScript tests. CI runs `go`,
+> `typescript`, and `container`. The Go server/client/CLI and TypeScript SDK are
+> implemented; P2P is optional and relay-first, and T-208 short-code PAKE is
+> not implemented.
 
 ## Why
 

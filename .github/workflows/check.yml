@@ -35,7 +35,25 @@ jobs:
       - name: Vulnerability scan
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
+          # Exit 1 is a tool/database/network error (vuln.go.dev occasionally
+          # returns EOF); retry only that. Exit 3 means vulnerabilities were
+          # found and must fail immediately. Exit 0 is clean.
+          for attempt in 1 2 3 4 5; do
+            set +e
+            govulncheck ./...
+            code=$?
+            set -e
+            if [ "$code" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$code" -ne 1 ]; then
+              exit "$code"
+            fi
+            echo "govulncheck database/network error (attempt $attempt); retrying..." >&2
+            sleep 5
+          done
+          echo "govulncheck failed after 5 attempts" >&2
+          exit 1
 
   container:
     runs-on: ubuntu-latest
