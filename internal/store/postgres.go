@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -54,6 +57,38 @@ func WithOperationHook(hook func(operation string, elapsed time.Duration, ok boo
 	return func(s *Postgres) { s.onOperation = hook }
 }
 
+// openGorm opens the pgx pool behind gorm with a bounded release check. Every
+// connection reused from the pool is pinged within ReleaseTimeout; a connection
+// that stopped answering returns driver.ErrBadConn, so database/sql drops it and
+// the next acquisition opens a fresh one instead of holding the slot forever.
+func openGorm(dsn string, logf func(context.Context, slog.Level, string, ...any)) (*gorm.DB, error) {
+	if logf == nil {
+		logf = func(ctx context.Context, level slog.Level, msg string, args ...any) {
+			slog.Default().Log(ctx, level, msg, args...)
+		}
+	}
+	return gorm.Open(postgres.New(postgres.Config{
+		DSN: dsn,
+		OptionOpenDB: []stdlib.OptionOpenDB{
+			// The release check below always pings, so the driver's idle-only
+			// ping would only duplicate the round trip.
+			stdlib.OptionShouldPing(func(context.Context, stdlib.ShouldPingParams) bool { return false }),
+			stdlib.OptionResetSession(func(ctx context.Context, conn *pgx.Conn) error {
+				pingCtx, cancel := context.WithTimeout(ctx, ReleaseTimeout)
+				defer cancel()
+				if err := conn.Ping(pingCtx); err != nil {
+					logf(ctx, slog.LevelWarn, "replaced a database connection that stopped answering", "error", err)
+					return driver.ErrBadConn
+				}
+				return nil
+			}),
+		},
+	}), &gorm.Config{
+		Logger:               logger.Discard,
+		DisableAutomaticPing: true,
+	})
+}
+
 // Connect returns a lazily connected pool; an unavailable database at startup only delays connection.
 func Connect(url string, maxConnections uint32, options ...Option) (*Postgres, error) {
 	opts, err := ConnectOptions(url)
@@ -67,24 +102,7 @@ func Connect(url string, maxConnections uint32, options ...Option) (*Postgres, e
 	if int(maxConnections) < minConnections {
 		minConnections = int(maxConnections)
 	}
-	handle, err := gorm.Open(postgres.Open(opts.DSN), &gorm.Config{
-		Logger:               logger.Discard,
-		DisableAutomaticPing: true,
-	})
-	if err != nil {
-		return nil, storageError(err)
-	}
-	sqlDB, err := handle.DB()
-	if err != nil {
-		return nil, storageError(err)
-	}
-	sqlDB.SetMaxOpenConns(int(maxConnections))
-	sqlDB.SetMaxIdleConns(minConnections)
-	sqlDB.SetConnMaxLifetime(30 * time.Minute)
-	sqlDB.SetConnMaxIdleTime(60 * time.Second)
 	s := &Postgres{
-		gorm:   handle,
-		sql:    sqlDB,
 		opts:   opts,
 		maxCon: int(maxConnections),
 		now:    clock.NewSystem().NowMS,
@@ -96,6 +114,20 @@ func Connect(url string, maxConnections uint32, options ...Option) (*Postgres, e
 	for _, option := range options {
 		option(s)
 	}
+	handle, err := openGorm(opts.DSN, s.logf)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	sqlDB, err := handle.DB()
+	if err != nil {
+		return nil, storageError(err)
+	}
+	sqlDB.SetMaxOpenConns(int(maxConnections))
+	sqlDB.SetMaxIdleConns(minConnections)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(60 * time.Second)
+	s.gorm = handle
+	s.sql = sqlDB
 	return s, nil
 }
 
@@ -152,10 +184,7 @@ func (s *Postgres) ready(ctx context.Context) error {
 	started := time.Now()
 	connectCtx, cancel := context.WithTimeout(ctx, ConnectTimeout)
 	defer cancel()
-	handle, err := gorm.Open(postgres.Open(s.opts.DSN), &gorm.Config{
-		Logger:               logger.Discard,
-		DisableAutomaticPing: true,
-	})
+	handle, err := openGorm(s.opts.DSN, s.logf)
 	if err != nil {
 		return storageError(err)
 	}

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — 2026-12-09
+## Unreleased — 2026-12-10
 
 ### Added
 
@@ -15,13 +15,14 @@
 
 - Tenant TLS terminates on the client; tenant private keys never leave it.
 - Admin export is capped at 1 GiB and returns 500 before sending a partial body.
+- PostgreSQL pool connections are pinged with a 5 s bound before reuse; a stalled connection is discarded instead of holding its slot.
 - P2P is optional and never replaces relay; private mode does not hide total
   volume, timing, or source IPs.
 
 ### Quality
 
-- Upstream parity gates: 193/193 tests MAPPED, 39/39 features VERIFIED,
-  818 symbols, 0 MISSING.
+- Upstream parity gates: 194/194 tests MAPPED, 39/39 features VERIFIED,
+  820 symbols, 0 MISSING.
 - Deterministic auto-review evidence and independent reviewer in the development
   repository; public CI runs Go, TypeScript, and container checks.
 - External interop and fuzz results are recorded in the development repository.

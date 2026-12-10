@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -803,5 +806,152 @@ func TestCreatesRateLimitsIndex(t *testing.T) {
 	row := store.gorm.Raw("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'rate_limits' AND indexname = 'rate_limits_tat'").Row()
 	if err := row.Scan(&name); err != nil || name != "rate_limits_tat" {
 		t.Fatalf("rate_limits_tat = %q, %v; want rate_limits_tat", name, err)
+	}
+}
+
+// stallingProxy forwards to the test database until Stall is called. Connections
+// opened before the stall stop passing bytes but stay open, like a socket whose
+// peer vanished without a reset.
+type stallingProxy struct {
+	listener  net.Listener
+	upstream  string
+	epoch     atomic.Uint64
+	done      chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	closed    bool
+	conns     map[net.Conn]struct{}
+	wg        sync.WaitGroup
+}
+
+func newStallingProxy(t *testing.T, upstream string) *stallingProxy {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for the stalling proxy: %v", err)
+	}
+	proxy := &stallingProxy{
+		listener: listener,
+		upstream: upstream,
+		done:     make(chan struct{}),
+		conns:    make(map[net.Conn]struct{}),
+	}
+	proxy.wg.Add(1)
+	go proxy.accept()
+	t.Cleanup(proxy.Close)
+	return proxy
+}
+
+func (p *stallingProxy) Port() int {
+	return p.listener.Addr().(*net.TCPAddr).Port
+}
+
+func (p *stallingProxy) Stall() {
+	p.epoch.Add(1)
+}
+
+func (p *stallingProxy) Close() {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		close(p.done)
+		_ = p.listener.Close()
+		for conn := range p.conns {
+			_ = conn.Close()
+		}
+		p.mu.Unlock()
+		p.wg.Wait()
+	})
+}
+
+func (p *stallingProxy) accept() {
+	defer p.wg.Done()
+	for {
+		client, err := p.listener.Accept()
+		if err != nil {
+			return
+		}
+		server, err := net.Dial("tcp", p.upstream)
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = client.Close()
+			_ = server.Close()
+			continue
+		}
+		p.conns[client] = struct{}{}
+		p.conns[server] = struct{}{}
+		p.wg.Add(2)
+		p.mu.Unlock()
+		opened := p.epoch.Load()
+		go p.pipe(client, server, opened)
+		go p.pipe(server, client, opened)
+	}
+}
+
+func (p *stallingProxy) pipe(from, to net.Conn, opened uint64) {
+	defer p.wg.Done()
+	buffer := make([]byte, 8192)
+	for {
+		n, err := from.Read(buffer)
+		if n > 0 {
+			if p.epoch.Load() > opened {
+				<-p.done
+				return
+			}
+			if _, writeErr := to.Write(buffer[:n]); writeErr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// TestAConnectionStalledMidStatementFreesItsPoolSlot mirrors the upstream
+// a_connection_stalled_mid_statement_frees_its_pool_slot test: after a statement
+// times out on a stalled socket in a one-connection pool, the next acquisition
+// must get a fresh connection within ReleaseTimeout + 5s.
+func TestAConnectionStalledMidStatementFreesItsPoolSlot(t *testing.T) {
+	databaseURL := TestDatabaseURL(t)
+	parsed, err := url.Parse(databaseURL)
+	if err != nil {
+		t.Fatalf("parsing the test database URL: %v", err)
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = "5432"
+	}
+	proxy := newStallingProxy(t, net.JoinHostPort(parsed.Hostname(), port))
+	parsed.Host = net.JoinHostPort("127.0.0.1", strconv.Itoa(proxy.Port()))
+	store, err := Connect(parsed.String(), 1)
+	if err != nil {
+		t.Fatalf("connecting through the stalling proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := store.sql.ExecContext(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("warming the connection: %v", err)
+	}
+
+	proxy.Stall()
+	stalledCtx, cancelStalled := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	_, err = store.sql.ExecContext(stalledCtx, "SELECT 1")
+	cancelStalled()
+	if err == nil {
+		t.Fatal("the statement on the stalled connection unexpectedly succeeded")
+	}
+
+	afterCtx, cancelAfter := context.WithTimeout(context.Background(), ReleaseTimeout+5*time.Second)
+	defer cancelAfter()
+	if _, err := store.sql.ExecContext(afterCtx, "SELECT 1"); err != nil {
+		t.Fatalf("the stalled connection's pool slot was not freed: %v", err)
 	}
 }

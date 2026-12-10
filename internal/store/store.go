@@ -33,6 +33,9 @@ const (
 	QueryTimeout   = 10 * time.Second
 	CountsTimeout  = 60 * time.Second
 	ConnectTimeout = 20 * time.Second
+	// ReleaseTimeout bounds the health check before a pooled connection is reused;
+	// a connection that stops answering is discarded instead of holding its slot.
+	ReleaseTimeout = 5 * time.Second
 	ProbeTimeout   = 5 * time.Second
 	WarmInterval   = 10 * time.Second
 	MinConnections = 8
